@@ -1,8 +1,7 @@
 # -*- coding: utf-8 -*-
 """pr_4_contour_compare -- Baseline 对比层：形貌对比图绘制与报告导出。
 
-从 pr6.1.py 拆分而来。依赖方向（单向）：
-pr_1_config -> pr_3_contour_calc -> 本模块。
+依赖方向（单向）：pr_1_config -> pr_3_contour_calc -> 本模块。
 计算部分（square_baseline/compare_morphologies/build_morphology）
 在 pr_3_contour_calc；本模块只负责可视化与导出。
 """
@@ -35,6 +34,10 @@ from pr_1_config import (
 )
 from pr_3_contour_calc import _finite_number
 
+
+# =====================================================================
+# Baseline 可视化（轮廓对比图 / 分类表 / 偏差条形图）
+# =====================================================================
 
 def _sample_caption(sample, limit=25, with_class=False):
     name = sample["name"].replace("\n", " ")
@@ -392,7 +395,7 @@ def export_baseline_report(report, folder):
     pillar_fields = identity_fields + ["pillar", "included", "reason", *[key for key, _, _ in MORPHOMETRY]]
     write_rows("pillars", "per_pillar_morphology.csv", pillar_rows, pillar_fields)
 
-    # v6.3 形貌量化对照：每样本互斥分类 + 六类量值（基准行在前）。
+    # 形貌量化对照：每样本互斥分类 + 六类量值（基准行在前）。
     profiles = report.get("profiles") or {}
     profile_entries = []
     if profiles.get("baseline"):
