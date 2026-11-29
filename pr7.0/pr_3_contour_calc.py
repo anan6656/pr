@@ -1,8 +1,7 @@
 # -*- coding: utf-8 -*-
 """pr_3_contour_calc -- 轮廓计算层：绘图、边界导出、统计与形貌量化。
 
-从 pr6.1.py 拆分而来。依赖方向（单向）：
-pr_1_config -> pr_2_image_recognition -> 本模块。
+依赖方向（单向）：pr_1_config -> pr_2_image_recognition -> 本模块。
 本模块不包含 GUI、Baseline 报告绘制（pr_4_contour_compare）
 与图像处理管线（pr_2_image_recognition）。
 """
@@ -18,17 +17,20 @@ from pr_1_config import (
     ALPHA,
     AXIS_MARGIN_B,
     AXIS_MARGIN_L,
+    BANNER_MAX_ANOMALY_ITEMS,
+    EDGE_SUPPORT_GATE,
     ENABLE_LER_OUTLIER_FLAG,
+    ENABLE_SUBPIXEL_MEASURE,
     LINE_THICKNESS,
     MORPH_MODE_BIN_MIN_NM,
     MORPH_MODE_BIN_RATIO,
     MORPH_MODE_FLAT_FACTOR,
     MORPH_NOISE_K,
+    MORPH_PRIMARY_VOTE_MIN,
     MORPH_SHAPE_CAP_NM,
     MORPH_SHAPE_CD_RATIO,
     MORPH_SHAPE_CD_RATIO_BY_KEY,
     MORPH_SHAPE_FLOOR_NM,
-    MORPH_TOP_ROUNDING_CD_RATIO,
     MORPHOLOGY_DEFINITION,
     MORPHOMETRY,
     MORPH_SHAPES,
@@ -181,7 +183,7 @@ def draw_1d_profile_horizontal(
     return canvas
 
 
-# ---- v6.3 中文文本与分类横幅（v6.4 起横幅蓝色加粗）----
+# ---- 中文文本与分类横幅（横幅蓝色加粗）----
 _CN_FONT_CANDIDATES = ("msyh.ttc", "simhei.ttf", "simsun.ttc")
 _CN_FONT_BOLD_CANDIDATES = ("msyhbd.ttc", "msyh.ttc", "simhei.ttf", "simsun.ttc")
 _CN_FONT_CACHE = {}
@@ -250,7 +252,7 @@ def draw_text_cn(img, text, org, font_size=22, color=(0, 0, 0), bg=None, bold=Fa
 def draw_classification_banner(img, label_cn, counts=None, thresholds=None, rating=None):
     """返回顶部扩展了分类横幅条的新图；label_cn 为空则原样返回副本。
 
-    v6.5：改为扩展画布——顶部新增 RESULT_BANNER_H 深蓝底横幅条，
+    采用扩展画布——顶部新增 RESULT_BANNER_H 深蓝底横幅条，
     原图（含坐标轴与柱体）完整下移保留，不再覆盖任何原图像素。
     文字为白色加粗（粗体字库/伪粗描边）；draw_text_cn 完全失败时
     退化为 ASCII putText（★ 降级为 *），再失败则恢复原图尺寸。
@@ -265,13 +267,17 @@ def draw_classification_banner(img, label_cn, counts=None, thresholds=None, rati
     except (TypeError, ValueError):
         stars = ""
     text = f"Profile: {label_cn}" + (f" {stars}" if stars else "")
+    # v8.5.1 横幅简化：只追加异常形貌计数（排除 Normal），最多
+    # BANNER_MAX_ANOMALY_ITEMS 条；逐柱明细在右侧统计面板/GUI 统计树。
     if counts:
         try:
-            items = sorted(counts.items(), key=lambda kv: -kv[1])
-            text += " · " + "、".join(f"{k}×{v}" for k, v in items if v)
+            items = [(k, v) for k, v in sorted(counts.items(), key=lambda kv: -kv[1])
+                     if k != "Normal" and v][:max(0, int(BANNER_MAX_ANOMALY_ITEMS))]
+            if items:
+                text += " · " + "、".join(f"{k}×{v}" for k, v in items)
         except Exception:
             pass
-    font_size = 20  # v6.5.1: 22px 字 bbox 底 y≈36 越过 34px 条带压到原图首行, 降到 20
+    font_size = 20  # 22px 字 bbox 底 y≈36 越过 34px 条带压到原图首行, 降到 20
     pad = 6
     strip_h = int(RESULT_BANNER_H)
     extended = np.full(
@@ -282,7 +288,7 @@ def draw_classification_banner(img, label_cn, counts=None, thresholds=None, rati
         return draw_text_cn(extended, message, (pad, 5), font_size=size or font_size,
                             color=(255, 255, 255), bold=True)
 
-    # v7.0.1 横幅自适应：文字超宽时先逐步缩小字号，仍超宽才去掉计数后缀，
+    # 横幅自适应：文字超宽时先逐步缩小字号，仍超宽才去掉计数后缀，
     # 保证窄图上分类与星级完整可见（此前直接截断，出现"Norma2"这类残缺）。
     max_w = extended.shape[1] - 2 * pad
     box = _paint(text)
@@ -435,11 +441,11 @@ def render_combined(img, columns, structure_profile, nm_per_px=1.0, main_img=Non
     out = np.full((mh + profile_h, mw + pw, 3), 250, dtype=np.uint8)
     out[:mh, :mw] = main_img
     out[mh:mh + profile_h, AXIS_MARGIN_L:AXIS_MARGIN_L + w] = x_profile
-    # v6.5：横幅扩展画布使主图内容整体下移 RESULT_BANNER_H，
+    # 横幅扩展画布使主图内容整体下移 RESULT_BANNER_H，
     # 右侧逐柱面板与主图柱体对齐需同样下移。
     out[RESULT_BANNER_H:RESULT_BANNER_H + h, mw:mw + pw] = y_profile
 
-    # v6.6 顶栏贯通：分类横幅只画在主图宽度上，右侧逐柱面板顶部会留白块，
+    # 顶栏贯通：分类横幅只画在主图宽度上，右侧逐柱面板顶部会留白块，
     # 视觉上像"上方缺一块"。取主图顶栏颜色补齐右段，并在其上标注面板含义。
     strip_h = int(RESULT_BANNER_H)
     if strip_h > 0 and main_img.shape[0] > strip_h:
@@ -466,8 +472,6 @@ def render_combined(img, columns, structure_profile, nm_per_px=1.0, main_img=Non
         (80, 80, 80), 1
     )
     return out
-
-
 
 
 # =====================================================================
@@ -786,8 +790,8 @@ def _row_noise_sigma_nm(y, width):
     return sigma if math.isfinite(sigma) and sigma > 0 else None
 
 
-# v7.1.0：周期起伏（_periodic_edge_metrics）已删除——侧壁频谱拟合受单包络形貌与
-# 噪声影响大，不做为形貌判据；粗糙度只保留 LER/LWR 3σ。
+# 周期起伏（_periodic_edge_metrics）不作为形貌判据——侧壁频谱拟合受单包络形貌与
+# 噪声影响大；粗糙度只保留 LER/LWR 3σ。
 
 
 
@@ -836,7 +840,7 @@ def contour_morphology(y, left, right, valid_left=None, valid_right=None, cd_mod
         out["t_top_nm"] = positive_q90((width - base)[top])
         out["footing_nm"] = positive_q90((width - base)[bottom])
         out["undercut_nm"] = positive_q90((base - width)[bottom])
-        # 中间细/粗（v7.5.0）：除"中段相对标准 CD"外，中间细再取"中段相对
+        # 中间细/粗：除"中段相对标准 CD"外，中间细再取"中段相对
         # 底部宽"的对比——人工判断中间细看的是柱身比柱脚细（锥形柱，A4CD536
         # 中段 8.72 vs 底部 10.46、A52Q193 19.51 vs 23.34）；仅用众数 CD 作
         # 基准时这类信号幅度过小（0.1nm 级）会漏报。
@@ -856,7 +860,7 @@ def contour_morphology(y, left, right, valid_left=None, valid_right=None, cd_mod
         _trap = getattr(np, "trapezoid", None) or np.trapz
         area = float(_trap(cap_deficit, y[cap]))
         r_equiv = math.sqrt(max(0.0, area) / (2.0 * (1.0 - np.pi / 4.0)))
-        # v6.4 锥度扣除：面积式仅对"垂直侧壁+圆顶角"精确，梯形侧壁会把
+        # 锥度扣除：面积式仅对"垂直侧壁+圆顶角"精确，梯形侧壁会把
         # 整体锥度亏缺误计入圆角（虚增 r≈0.305·H·√k）。以中段 sane 行
         # 线性拟合锥度线 T(y) 外推到 cap 区，仅残差亏缺进换算。y 向下增大，
         # a>0（向下变宽=顶部收窄）与 a<0（向下变窄）都是物理锥形，残差
@@ -874,7 +878,7 @@ def contour_morphology(y, left, right, valid_left=None, valid_right=None, cd_mod
                 except Exception:
                     a, b = None, None
                 if a is not None and np.isfinite(a) and np.isfinite(b):
-                    # v6.5 锥度线封顶：中段远宽于帽区时（自然圆帽/窄帽柱），
+                    # 锥度线封顶：中段远宽于帽区时（自然圆帽/窄帽柱），
                     # T(y) 外推会远超帽区观察宽度，把整个帽收窄误计为圆角。
                     # 以帽区最大观察宽 W_cap_max 为上限截断 T(y)，仅超出
                     # 帽区实际宽度的部分进残差。
@@ -885,13 +889,13 @@ def contour_morphology(y, left, right, valid_left=None, valid_right=None, cd_mod
                     area_t = float(_trap(resid, y[cap]))
                     r_taper = math.sqrt(max(0.0, area_t) / (2.0 * (1.0 - np.pi / 4.0)))
                     use_taper = True
-                    # v6.6：主量改为"顶部圆角亏缺深度（单侧）"。半径由面积
+                    # 主量改为"顶部圆角亏缺深度（单侧）"。半径由面积
                     # 开方换算，会把 2nm 的顶部亏缺放大到 5nm 量级（√(A/0.43)），
                     # 与肉眼看到的"顶部圆掉多少"不符；深度口径直接对应
                     # 单侧壁相对锥度线收缩的 nm 数，量值与 t_top/footing
                     # 等其余五类同量级可比。
                     cap_depth_side = 0.5 * positive_q90(resid)
-        # v6.5 圆帽上界：真圆角亏缺深度 max=2r 且底部归零，面积式 r 与其
+        # 圆帽上界：真圆角亏缺深度 max=2r 且底部归零，面积式 r 与其
         # 自洽；自然圆帽（平台+线性展宽）亏缺呈斜坡，面积式会虚增 r。
         # 以亏缺深度上界 deficit_max/2 封顶，对真圆角无影响，对斜坡亏缺
         # 消除虚增。
@@ -941,9 +945,9 @@ def _profile_rating(margin, eff_thr):
 
 
 def classify_profile_multi(metrics, shape_thr=None, wave_thr=None):
-    """多标签 + 星级分类（v6.5）。
+    """多标签 + 星级分类。
 
-    标签规则（v7.1.0：已移除驻波/周期起伏）：六类量值降序取 ≥ 生效阈值的
+    标签规则（驻波/周期起伏已移除）：六类量值降序取 ≥ 生效阈值的
     前两个（最多同时两个 profile），0 个 → Normal。
     生效阈值 = max(shape_thr, MORPH_SHAPE_CD_RATIO × CD)，与单标签口径一致。
     星级只评主标签量值 margin：≥3×阈值 ★★★、≥2× ★★、≥1× ★，否则 0。
@@ -1008,9 +1012,9 @@ def classify_profile_multi(metrics, shape_thr=None, wave_thr=None):
 
 
 def classify_profile(metrics, shape_thr=None, wave_thr=None):
-    """互斥单标签分类（v6.5 起为 classify_profile_multi 的兼容包装）。
+    """互斥单标签分类（classify_profile_multi 的兼容包装）。
 
-    （v7.1.0：驻波分类已移除）六类量值取最大者，否则 Normal。
+    驻波分类已移除；六类量值取最大者，否则 Normal。
     形状阈值 CD 归一化——生效阈值 =
     max(σ自适应阈值, MORPH_SHAPE_CD_RATIO×CD)，CD 取 cd_mode_nm（回退
     cd_mean_nm）。返回 {"label", "label_cn", "margin", "wave",
@@ -1030,9 +1034,18 @@ def build_morphology(columns, nm_per_px):
     eligible_widths, noise_sigmas = [], []
     z_grid = np.linspace(0.0, 1.0, PROFILE_SAMPLES)
     for col in columns:
-        rr = np.asarray(col["ranges"], dtype=float)
-        if len(rr) < 8 or rr[-1, 0] <= rr[0, 0]:
+        rr_int = np.asarray(col["ranges"], dtype=float)
+        if len(rr_int) < 8 or rr_int[-1, 0] <= rr_int[0, 0]:
             continue
+        # v8.5.0 亚像素测量：ranges_subpix 可用时用浮点边缘轨道，
+        # 否则回退整数轨道（quantized fallback）。
+        sub = col.get("ranges_subpix") if ENABLE_SUBPIXEL_MEASURE else None
+        if sub and len(sub) == len(rr_int):
+            rr = np.asarray(sub, dtype=float)
+            edge_track = "subpixel"
+        else:
+            rr = rr_int
+            edge_track = "int"
         y, left, right = rr.T * nm_per_px
         y = y - y[0]
         z = y / y[-1]
@@ -1044,12 +1057,13 @@ def build_morphology(columns, nm_per_px):
             validity[side] = np.array([by_row.get(int(round(row)), not by_row) for row in rr[:, 0]])
         metrics = contour_morphology(y, left, right, validity["left"], validity["right"])
         clipped = bool(col.get("clipped", False))
-        eligible = not clipped and float(col.get("edge_support", 1.0)) >= .6
+        eligible = not clipped and float(col.get("edge_support", 1.0)) >= EDGE_SUPPORT_GATE
         if eligible and _finite_number(metrics.get("noise_sigma_nm")) and metrics["noise_sigma_nm"] > 0:
             noise_sigmas.append(float(metrics["noise_sigma_nm"]))
         record = {"label": f"PR{col['label']}", "metrics": metrics, "included": eligible,
                   "reason": "图像/ROI 边界截断" if clipped else ("边缘证据不足" if not eligible else ""),
-                  "top_source": col.get("top_source"), "bottom_source": col.get("bottom_source")}
+                  "top_source": col.get("top_source"), "bottom_source": col.get("bottom_source"),
+                  "edge_track": edge_track}
         per_column.append(record)
         if eligible:
             # 平均路径同样剔除定位坏行（与 contour_morphology 守卫同口径），
@@ -1064,12 +1078,12 @@ def build_morphology(columns, nm_per_px):
             aligned_right.append(np.interp(z_grid, z, right))
             heights.append(float(y[-1]))
             eligible_widths.extend((rr[:, 2] - rr[:, 1]) * nm_per_px)
-    # 全图 CD 众数先算（v6.5：分类阈值含 CD 归一化项，需在此前可得）。
+    # 全图 CD 众数先算（分类阈值含 CD 归一化项，需在此前可得）。
     global_cd_mode, global_cd_method = (None, "none")
     if eligible_widths:
         global_cd_mode, global_cd_method = _mode_width_nm(eligible_widths)
     # σ_noise 由图像识别结果自适应：纳入柱单柱噪声的中位数；无纳入柱时阈值取下限。
-    # v6.4：σ 自适应阈值加上限（防高噪声图阈值过高漏报真实形貌）。
+    # σ 自适应阈值加上限（防高噪声图阈值过高漏报真实形貌）。
     noise_sigma = float(np.median(noise_sigmas)) if noise_sigmas else None
     if _finite_number(noise_sigma) and noise_sigma > 0:
         shape_thr = max(MORPH_SHAPE_FLOOR_NM,
@@ -1109,13 +1123,44 @@ def build_morphology(columns, nm_per_px):
     if global_cd_mode is not None:
         metrics["cd_mode_nm"] = float(global_cd_mode)
         metrics["cd_mode_method"] = global_cd_method
-    # v6.5：整图分类改多标签+星级；labels 取超阈值量值前二，rating 按主标签
+    # 整图分类用多标签+星级；labels 取超阈值量值前二，rating 按主标签
     # 量值相对生效阈值的倍数评定。单标签五字段由 multi 结果保持兼容。
     classification = classify_profile_multi(metrics, shape_thr)
     counts = {}
     for record in included:
         label_cn = record["classification"]["label_cn"]
         counts[label_cn] = counts.get(label_cn, 0) + 1
+    # v8.5.2 整图主标签逐柱投票重排：Footing 与中间细量值物理同源（锥形柱
+    # 两项都大），量值排序可能与逐柱多数派相反（A4CD536/A52Q193/A68D024）。
+    # 第二标签逐柱计数 ≥ MORPH_PRIMARY_VOTE_MIN×纳入柱数且多于主标签计数时
+    # 互换主次（rating 按新主标签量值重评）；平手保持量值序。
+    labels = classification.get("labels") or []
+    if len(labels) == 2 and included:
+        primary_key, second_key = labels[0], labels[1]
+        vote = {primary_key: 0, second_key: 0}
+        for record in included:
+            k = record["classification"].get("label")
+            if k in vote:
+                vote[k] += 1
+        if (vote[second_key] > vote[primary_key]
+                and vote[second_key] >= MORPH_PRIMARY_VOTE_MIN * len(included)):
+            labels = [second_key, primary_key]
+            labels_cn = list(reversed(classification["labels_cn"]))
+            new_margin = None
+            for value, key, _label in classification.get("sorted_shapes") or []:
+                raw = key[:-3] if key.endswith("_nm") else key
+                if raw == second_key:
+                    new_margin = float(value)
+                    break
+            classification = dict(classification)
+            classification["labels"] = labels
+            classification["labels_cn"] = labels_cn
+            classification["label"] = second_key
+            classification["label_cn"] = labels_cn[0]
+            if new_margin is not None:
+                classification["margin"] = new_margin
+                classification["rating"] = _profile_rating(
+                    new_margin, classification.get("eff_thr"))
     method_counts = {}
     for record in per_column:
         method = record["metrics"].get("cd_mode_method") or "none"
@@ -1151,8 +1196,12 @@ def square_baseline(cd_nm, height_nm):
     return result
 
 
+# =====================================================================
+# Baseline 支撑（方波基准 + 样本对比 + 统计输出）
+# =====================================================================
+
 def _profile_entry(sample):
-    """提取单个样本的互斥形貌分类与六类量化值（v6.3 baseline 量化对比用）。"""
+    """提取单个样本的互斥形貌分类与六类量化值（baseline 量化对比用）。"""
     cls = sample.get("classification") or {}
     metrics = sample.get("metrics") or {}
     return {"sample_id": sample.get("sample_id", ""),
@@ -1639,7 +1688,7 @@ def write_stats_file(out_txt_path, data, detection_meta=None):
     rows.append(["形貌（可同时存在）", morphology_labels(morph["metrics"]), *morph_labels])
     classifications = [c["classification"]["label_cn"] for c in morph["per_column"]]
     rows.append(["形貌分类（互斥）", morph["classification"]["label_cn"], *classifications])
-    # v6.5 整图多标签+星级：labels_cn 以 + 连接，主标签按量值/生效阈值倍数评星。
+    # 整图多标签+星级：labels_cn 以 + 连接，主标签按量值/生效阈值倍数评星。
     cls_multi = morph.get("classification") or {}
     labels_cn = cls_multi.get("labels_cn") or []
     rating = cls_multi.get("rating") or 0
