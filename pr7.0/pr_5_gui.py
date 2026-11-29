@@ -1,11 +1,10 @@
 # -*- coding: utf-8 -*-
 """pr_5_gui -- 前端 UI 层：Tkinter 主界面、帮助窗口与 Baseline 对比窗口。
 
-从 pr6.1.py 拆分而来。依赖方向（单向）：
+依赖方向（单向）：
 pr_1_config -> pr_2_image_recognition -> pr_3_contour_calc -> pr_4_contour_compare -> 本模块。
-拆分前单文件里 ``core = sys.modules[__name__]`` 指向自身；
-拆分后改为 ``import pr_1_config as core``，运行时可变参数通过
-``_sync_param`` 同步到所有已导入该参数的模块，保持原语义。
+运行时可变参数通过 ``_sync_param`` 同步到所有已导入该参数的模块
+（``core`` 即 ``pr_1_config``），保持参数修改全模块生效。
 """
 
 import contextlib
@@ -46,7 +45,9 @@ from pr_1_config import (
     SHAPE_HELP,
     STEP_HELP,
     AXIS_MARGIN_L,
+    AXIS_MARGIN_B,
     PANEL_W,
+    PR_COLORS,
     image_key,
     read_image_scale,
     save_image_scale,
@@ -747,11 +748,12 @@ class App(tk.Tk):
         self._roi = None
         self._drag = None
 
-        self._m1 = None
-        self._m2 = None
-        # 直线量测拖拽状态。_measure_drag 为 0/1 时表示正在拖动 A/B。
+        # 多量测共存：每条记录 {"id", "type": "dist"|"angle", "points", "active"}
+        self._measures = []
+        self._measure_next_id = 1
+        # 直线量测拖拽状态。_measure_drag 为 (id, 0/1) 时表示正在拖动某条量测的 A/B。
         self._measure_drag = None
-        self._measure_creating = False
+        self._measure_creating = None
         self._measure_moved = False
         self._measure_preview_point = None
         self._line_profile_data = None
@@ -764,8 +766,6 @@ class App(tk.Tk):
         self._profile_span = []
         # Matplotlib 曲线上的可拖拽对象："pick"、"span0" 或 "span1"。
         self._profile_drag = None
-
-        self._ang = []
 
         self._last_img_name = None
         self._analysis_cache = {"tool": None, "user": None}
@@ -1240,12 +1240,23 @@ class App(tk.Tk):
         # 锁定面板尺寸：只随窗口布局变化，不随图片请求尺寸反馈伸缩，
         # 否则"大图撑大面板->缩放变小->面板回弹"会循环，预览忽大忽小
         self.frm_tool.pack_propagate(False)
+        # 左键点击结果图删除命中的柱子（重编号/重统计/重渲染）
+        self.lbl_tool.bind("<Button-1>", lambda e: self._on_result_label_click("_tool", e))
 
+        tool_btns = ttk.Frame(self.frm_tool)
+        tool_btns.pack(pady=3)
+        self.btn_restore_tool = ttk.Button(
+            tool_btns,
+            text="恢复全部",
+            command=lambda: self._restore_columns("_tool"),
+            state="disabled",
+        )
+        self.btn_restore_tool.pack(side="left", padx=(0, 4))
         ttk.Button(
-            self.frm_tool,
+            tool_btns,
             text="保存预览图…",
             command=lambda: self._save_preview_img("tool")
-        ).pack(pady=3)
+        ).pack(side="left")
 
         self.frm_user = ttk.LabelFrame(result_row, text="ROI 识别")
         self.frm_user.pack(side="left", fill="both", expand=True, padx=(2, 0))
@@ -1263,12 +1274,23 @@ class App(tk.Tk):
         self.lbl_user.pack(fill="both", expand=True)
         # 与 frm_tool 相同：锁定面板尺寸，保证两预览区域大小恒定
         self.frm_user.pack_propagate(False)
+        # ROI 结果图同样支持点击删除柱子
+        self.lbl_user.bind("<Button-1>", lambda e: self._on_result_label_click("_user", e))
 
+        user_btns = ttk.Frame(self.frm_user)
+        user_btns.pack(pady=3)
+        self.btn_restore_user = ttk.Button(
+            user_btns,
+            text="恢复全部",
+            command=lambda: self._restore_columns("_user"),
+            state="disabled",
+        )
+        self.btn_restore_user.pack(side="left", padx=(0, 4))
         ttk.Button(
-            self.frm_user,
+            user_btns,
             text="保存预览图…",
             command=lambda: self._save_preview_img("user")
-        ).pack(pady=3)
+        ).pack(side="left")
 
         mid.bind("<Configure>", self._on_mid_resize)
         # 初始化预览区为正方形
@@ -1569,6 +1591,10 @@ class App(tk.Tk):
             # 列表仍可编辑标定，不因选择一张历史文件立即启动阻塞性的识别。
             self.var_status.set(f"已选中 {os.path.basename(path)}，可设置本图比例尺；点击“分析选中图像”查看新结果。")
 
+    # -----------------------------------------------------------------
+    # 参数收集与比例尺标定
+    # -----------------------------------------------------------------
+
     def _collect_params(self):
         folder = self._folder()
         if not os.path.isdir(folder):
@@ -1665,6 +1691,10 @@ class App(tk.Tk):
             self.after_cancel(self._live_job)
 
         self._live_job = self.after(320, self._run_live)
+
+    # -----------------------------------------------------------------
+    # 任务调度与执行（防抖 / 后台线程 / 队列消费）
+    # -----------------------------------------------------------------
 
     def _run_live(self):
         self._live_job = None
@@ -1931,14 +1961,12 @@ class App(tk.Tk):
 
         if changed:
             self._roi = None
-            self._m1 = None
-            self._m2 = None
+            self._measures = []
             self._measure_drag = None
-            self._measure_creating = False
+            self._measure_creating = None
             self._measure_moved = False
             self._measure_preview_point = None
             self._m2_preview = None
-            self._ang = []
             self._tool_bgr = self._user_bgr = None
             self._analysis_cache = {"tool": None, "user": None}
             self._last_stat_src = {"tool": None, "user": None}
@@ -2063,7 +2091,7 @@ class App(tk.Tk):
         用于在 _tool 图尚未到达时预估缩放比，避免预览跳变。
         """
         n = max(int(self._n_columns or 0), 0)
-        # v6.5：主图顶部含 RESULT_BANNER_H 横幅条（render_combined 主图整体加高）
+        # 主图顶部含 RESULT_BANNER_H 横幅条（render_combined 主图整体加高）
         return main_h + 120 + RESULT_BANNER_H, main_w + PANEL_W * n
 
     @staticmethod
@@ -2120,7 +2148,7 @@ class App(tk.Tk):
                 self.lbl_user.configure(image="", text="（尚无人工识别结果）")
             return
 
-        # v6.5：改用 Label 实际客户区（winfo_*）计算统一缩放比，
+        # 改用 Label 实际客户区（winfo_*）计算统一缩放比，
         # 旧的 "frame-8/-42" 估算值偏大，预览图底部/右侧会被裁切。
         lw_t, lh_t = self._label_client_size(self.lbl_tool, self.frm_tool)
         common = max(0.02, min(2.0, lw_t / tool_w, lh_t / tool_h))
@@ -2167,7 +2195,7 @@ class App(tk.Tk):
         margin = 6  # 稍微减小边距，使预览区更大
         total_gap = 2  # 两个预览区之间的间隔
         square_size = (row_width - total_gap) // 2 - margin
-        square_size = max(100, min(square_size, 760, max(100, parent.winfo_height() - 10)))  # v6.5 上限 600→760，大屏预览更大
+        square_size = max(100, min(square_size, 760, max(100, parent.winfo_height() - 10)))  # 上限 760，大屏预览更大
 
         # 设置两个 LabelFrame 为正方形
         self.frm_tool.configure(width=square_size, height=square_size)
@@ -2181,7 +2209,142 @@ class App(tk.Tk):
             self._resize_job = self.after(120, self._redraw_preview)
 
     # -----------------------------------------------------------------
-    # Canvas
+    # 结果预览图点击删除柱子（人工剔除误识别柱，可"恢复全部"）
+    # -----------------------------------------------------------------
+
+    def _restore_button(self, tag):
+        return self.btn_restore_tool if tag == "_tool" else self.btn_restore_user
+
+    def _label_click_to_main(self, label, event, main_w, main_h):
+        """把结果预览 Label 上的点击坐标映射到主图内容像素坐标。
+
+        预览图以 anchor="nw" 固定在 Label 左上角，缩放比按
+        _put_previews 同款方式现算（Label 客户区 / 整图尺寸）。
+        预览 paint = 主图（左轴 AXIS_MARGIN_L + 下轴 AXIS_MARGIN_B，
+        带分类横幅时顶部再加 RESULT_BANNER_H）。主图内容区由原图尺寸
+        (main_w, main_h) 与 paint 尺寸差定位：x 从 AXIS_MARGIN_L 起，
+        y 从 paint 高 − main_h − AXIS_MARGIN_B 起（自动适配有无横幅）。
+        点击落在主图内容区时返回主图坐标 (x, y)，否则 None。
+        """
+        bgr = self._tool_bgr if label is self.lbl_tool else self._user_bgr
+        if bgr is None or main_w <= 0 or main_h <= 0:
+            return None
+        ih, iw = bgr.shape[:2]
+        frame = self.frm_tool if label is self.lbl_tool else self.frm_user
+        lw, lh = self._label_client_size(label, frame)
+        if iw <= 0 or ih <= 0 or lw <= 0 or lh <= 0:
+            return None
+        s = max(0.02, min(2.0, lw / iw, lh / ih))
+        px = event.x / s
+        py = event.y / s
+        # 主图内容区：左轴右侧；y 起点按 paint 与原图的高度差推得
+        # （有横幅 = RESULT_BANNER_H，无横幅 = 0，两种布局都正确）
+        y0 = ih - main_h - AXIS_MARGIN_B
+        x0 = AXIS_MARGIN_L
+        if y0 < 0 or not (x0 <= px < x0 + main_w and y0 <= py < y0 + main_h):
+            return None
+        return px - x0, py - y0
+
+    def _on_result_label_click(self, tag, event):
+        """结果预览图左键点击：命中柱子（left≤x≤right）即删除并重算。
+
+        多根命中取 center_x 最近者；空点击（缝隙/横幅/面板）不动作。
+        """
+        if self.running:
+            return
+        payload = self._analysis_cache.get("tool" if tag == "_tool" else "user")
+        if not payload or not payload.get("columns"):
+            return
+        label = self.lbl_tool if tag == "_tool" else self.lbl_user
+        img = payload.get("img")
+        if img is None:
+            return
+        mh, mw = img.shape[:2]
+        pt = self._label_click_to_main(label, event, mw, mh)
+        if pt is None:
+            return
+        x, _y = pt
+        cols = payload["columns"]
+        hit = [c for c in cols if float(c["left"]) <= x <= float(c["right"])]
+        if not hit:
+            return
+        col = min(hit, key=lambda c: abs(float(c["center_x"]) - x))
+        self._delete_column_at(tag, col)
+
+    def _delete_column_at(self, tag, col):
+        """删除指定柱并走统一重算链（重编号/重统计/重渲染/写盘）。"""
+        payload = self._analysis_cache.get("tool" if tag == "_tool" else "user")
+        if payload is None:
+            return
+        # 首次删除时快照原始识别结果，供"恢复全部"还原
+        if "columns_original" not in payload:
+            payload["columns_original"] = copy.deepcopy(payload["columns"])
+        removed = col.get("label", "?")
+        try:
+            removed = int(removed)
+        except (TypeError, ValueError):
+            pass
+        cols = [c for c in payload["columns"] if c is not col]
+        kept = self._recompute_after_manual_edit(payload, tag, cols)
+        if kept is None:
+            return
+        deleted = payload.setdefault("manual_deleted", [])
+        deleted.append(removed)
+        self.var_status.set(
+            f"已删除 PR{removed}，剩余 {len(kept)} 根柱（累计人工删除 "
+            f"{len(deleted)} 根；点\"恢复全部\"可还原）"
+        )
+
+    def _recompute_after_manual_edit(self, payload, tag, cols):
+        """按删除/恢复后的柱集合重算统计与渲染，返回新柱列表或 None。
+
+        与批量导出同一口径：export_detection_outputs 完成统计计算与
+        6 个输出文件写盘，并返回与原 paint 同构的主图（预览缩放链路
+        假设 paint 尺寸稳定，不再拼 combined 综合图）。
+        """
+        cols = sorted(cols, key=lambda c: float(c["center_x"]))
+        for i, c in enumerate(cols, 1):
+            c["label"] = i
+            c["color"] = PR_COLORS[(i - 1) % len(PR_COLORS)]
+        try:
+            paint, stats, stats_path = export_detection_outputs(
+                payload["path"], payload["img"], cols,
+                payload.get("structure_profile"), payload["tag"],
+                detection_meta=payload.get("detection"),
+                scale=payload.get("scale"),
+                output_dir=os.path.dirname(payload["stats_path"]),
+            )
+        except Exception as exc:
+            self.var_status.set(f"删除后重算失败：{exc}")
+            return None
+        payload.update(columns=cols, paint=paint, stats=stats, stats_path=stats_path)
+        self._cache_payload(payload)
+        self._set_preview(payload["tag"], payload["img"], paint,
+                          os.path.basename(payload["path"]), payload)
+        orig = payload.get("columns_original")
+        self._restore_button(tag).configure(
+            state="normal" if orig and len(orig) != len(cols) else "disabled"
+        )
+        return cols
+
+    def _restore_columns(self, tag):
+        """恢复全部被人工删除的柱子（还原首次删除前的识别快照）。"""
+        if self.running:
+            return
+        payload = self._analysis_cache.get("tool" if tag == "_tool" else "user")
+        if not payload or not payload.get("columns_original"):
+            return
+        cols = copy.deepcopy(payload["columns_original"])
+        kept = self._recompute_after_manual_edit(payload, tag, cols)
+        if kept is None:
+            return
+        payload.pop("columns_original", None)
+        payload.pop("manual_deleted", None)
+        self._restore_button(tag).configure(state="disabled")
+        self.var_status.set(f"已恢复全部柱子，当前 {len(kept)} 根")
+
+    # -----------------------------------------------------------------
+    # 画布交互（ROI 框选 / 测距 / 角度标注）
     # -----------------------------------------------------------------
 
     def _bind_canvas(self):
@@ -2189,6 +2352,7 @@ class App(tk.Tk):
         self.cv_orig.bind("<B1-Motion>", self._cv_move)
         self.cv_orig.bind("<ButtonRelease-1>", self._cv_release)
         self.cv_orig.bind("<Motion>", self._cv_hover)
+        self.cv_orig.bind("<ButtonPress-3>", self._cv_right_press)
 
     def _tool(self):
         return self.var_canvas_tool.get()
@@ -2217,27 +2381,89 @@ class App(tk.Tk):
         y1 = y0 + float(self._oh) * float(self._scale)
         return x0 <= float(ex) < x1 and y0 <= float(ey) < y1
 
+    def _cv_right_press(self, e):
+        """右键单击某条量测：弹出菜单删除该条（多量测共存时的删除入口）。"""
+        if self.running or self._orig_bgr is None:
+            return
+        if not self._canvas_point_inside_image(e.x, e.y):
+            return
+        if not self._measures:
+            return
+
+        t = self._tool()
+        types = ("dist",) if t == "dist" else ("angle",) if t == "angle" else None
+        if types is None:
+            return
+
+        mid, idx = self._hit_measure(e.x, e.y, types=types)
+        if mid is None:
+            return
+
+        m = self._measure_by_id(mid)
+        if m is None:
+            return
+
+        menu = tk.Menu(self.cv_orig, tearoff=0)
+        menu.add_command(
+            label=f"删除该量测 ({m['type']})",
+            command=lambda: self._delete_measure(mid),
+        )
+        try:
+            menu.tk_popup(e.x_root, e.y_root)
+        finally:
+            menu.grab_release()
+
+    def _delete_measure(self, mid):
+        m = self._measure_by_id(mid)
+        if m is None:
+            return
+        self._measures.remove(m)
+        # 删除后把激活权交给最近一条同类量测（若存在）。
+        if self._measures and not self._active_measure():
+            self._measures[-1]["active"] = True
+        self._measure_drag = None
+        self._measure_creating = None
+        self._measure_moved = False
+        self._measure_preview_point = None
+        self._m2_preview = None
+        self._redraw_marks()
+        # 激活量测变化后刷新直线剖面（若处于直线剖面模式）。
+        self._refresh_profile_after_image_measure_change()
+
     def _on_tool_change(self):
         self._drag = None
         self._measure_drag = None
-        self._measure_creating = False
+        self._measure_creating = None
         self._measure_moved = False
         self._measure_preview_point = None
         self._m2_preview = None
 
         t = self._tool()
 
-        if t == "roi":
-            self._m1 = None
-            self._m2 = None
-            self._ang = []
-        elif t == "dist":
+        # 多量测共存：切换工具只清掉未完成的量测，已完成的全部保留
+        # （dist 需 2 点、angle 需 3 点），激活权交给新工具类型的量测。
+        keep = []
+        for m in self._measures:
+            done = (len(m["points"]) >= 3 if m["type"] == "angle"
+                    else len(m["points"]) >= 2)
+            if done:
+                keep.append(m)
+        self._measures = keep
+        if self._measures:
+            want = "dist" if t == "dist" else "angle" if t == "angle" else None
+            if not any(m.get("active") and m["type"] == want
+                       for m in self._measures):
+                for m in self._measures:
+                    m["active"] = False
+                for m in reversed(self._measures):
+                    if m["type"] == want:
+                        m["active"] = True
+                        break
+
+        if t == "dist":
             self._roi = None
-            self._ang = []
         else:
             self._roi = None
-            self._m1 = None
-            self._m2 = None
 
         self._profile_span = []
         self._profile_pick = None
@@ -2253,12 +2479,11 @@ class App(tk.Tk):
 
     def _clear_canvas_marks(self):
         self._roi = None
-        self._m1 = None
-        self._m2 = None
-        self._ang = []
+        self._measures = []
+        self._measure_next_id = 1
         self._drag = None
         self._measure_drag = None
-        self._measure_creating = False
+        self._measure_creating = None
         self._measure_moved = False
         self._measure_preview_point = None
         self._m2_preview = None
@@ -2296,26 +2521,85 @@ class App(tk.Tk):
 
         return target, None
 
-    def _nearest_measure_endpoint(self, ex, ey):
-        """返回鼠标附近的量测端点索引（0=A，1=B），否则返回 None。"""
-        if self._m1 is None or self._m2 is None:
-            return None
+    # ---------------- 多量测辅助 ----------------
 
-        points = (self._m1, self._m2)
-        # 端点以原图坐标保存，命中半径用屏幕像素计算，避免缩放后难以拖动。
+    def _measure_by_id(self, mid):
+        for m in self._measures:
+            if m["id"] == mid:
+                return m
+        return None
+
+    def _active_measure(self, types=None):
+        """返回当前激活的量测（可按类型过滤），没有则 None。"""
+        for m in reversed(self._measures):
+            if not m.get("active"):
+                continue
+            if types is not None and m["type"] not in types:
+                continue
+            return m
+        return None
+
+    def _activate_measure(self, mid):
+        for m in self._measures:
+            m["active"] = (m["id"] == mid)
+
+    def _point_to_segment_dist(self, p, a, b):
+        """点到线段的最短距离（原图坐标，与屏幕像素同域比较）。"""
+        px, py = float(p[0]), float(p[1])
+        ax, ay = float(a[0]), float(a[1])
+        bx, by = float(b[0]), float(b[1])
+        dx, dy = bx - ax, by - ay
+        seg2 = dx * dx + dy * dy
+        if seg2 <= 1e-12:
+            return math.hypot(px - ax, py - ay)
+        t = ((px - ax) * dx + (py - ay) * dy) / seg2
+        t = max(0.0, min(1.0, t))
+        return math.hypot(px - (ax + t * dx), py - (ay + t * dy))
+
+    def _hit_measure(self, ex, ey, types=None):
+        """返回 (量测id, 端点索引或None)；未命中返回 (None, None)。
+
+        端点以原图坐标保存，命中半径用屏幕像素计算，避免缩放后难以拖动。
+        """
+        if not self._measures:
+            return None, None
         radius = max(10.0, min(24.0, 9.0 + 5.0 * float(self._scale)))
-        best = None
-        best_d = radius * radius
-        for i, (x, y) in enumerate(points):
-            cx, cy = self._orig_to_cv(x, y)
-            d = (float(ex) - cx) ** 2 + (float(ey) - cy) ** 2
+        line_thr = max(6.0, 8.0 * float(self._scale))
 
+        best_mid, best_idx, best_d = None, None, float("inf")
+        for m in reversed(self._measures):
+            if types is not None and m["type"] not in types:
+                continue
+            pts = m["points"]
+            for i, (x, y) in enumerate(pts):
+                cx, cy = self._orig_to_cv(x, y)
+                d = math.hypot(float(ex) - cx, float(ey) - cy)
+                if d <= radius and d < best_d:
+                    best_mid, best_idx, best_d = m["id"], i, d
+            if best_mid is not None:
+                continue
+            if m["type"] == "dist" and len(pts) >= 2:
+                d = self._point_to_segment_dist(
+                    self._cv_to_orig(ex, ey), pts[0], pts[1])
+                if d <= line_thr:
+                    return m["id"], None
+            elif m["type"] == "angle" and len(pts) >= 2:
+                d1 = self._point_to_segment_dist(
+                    self._cv_to_orig(ex, ey), pts[0], pts[1])
+                d2 = self._point_to_segment_dist(
+                    self._cv_to_orig(ex, ey), pts[1], pts[2]) if len(pts) >= 3 else 1e18
+                if min(d1, d2) <= line_thr:
+                    return m["id"], None
+        if best_mid is not None:
+            return best_mid, best_idx
+        return None, None
 
-
-            if d <= best_d:
-                best = i
-                best_d = d
-        return best
+    def _nearest_measure_endpoint(self, ex, ey):
+        """兼容旧调用：返回 (量测id, 端点索引) 或 None。"""
+        mid, idx = self._hit_measure(ex, ey, types=("dist",))
+        if mid is None or idx is None:
+            return None
+        return (mid, idx)
 
     def _cv_press(self, e):
         if self.running or self._orig_bgr is None:
@@ -2333,32 +2617,38 @@ class App(tk.Tk):
         p = self._cv_to_orig(e.x, e.y)
 
         if t == "dist":
-            # 已有 A/B 时，优先命中端点并进入拖拽；点在其它位置才开始新量测。
-            hit = self._nearest_measure_endpoint(e.x, e.y)
-            if hit is not None:
-                self._measure_drag = hit
-                self._measure_creating = False
+            # 已有量测时，优先命中端点并进入拖拽；命中线身则仅激活；
+            # 点在空白处才开始一条新量测（不再覆盖旧量测）。
+            mid, idx = self._hit_measure(e.x, e.y, types=("dist",))
+            if mid is not None and idx is not None:
+                self._measure_drag = (mid, idx)
+                self._measure_creating = None
                 self._measure_moved = False
                 self._m2_preview = None
+                self._activate_measure(mid)
+                return
+            if mid is not None:
+                # 点在线身上：只激活该量测，剖面随之切换。
+                self._measure_drag = None
+                self._measure_creating = None
+                self._measure_moved = False
+                self._m2_preview = None
+                self._activate_measure(mid)
+                self._refresh_profile_after_image_measure_change(
+                    activate_line=True)
+                self._redraw_marks()
                 return
 
             self._measure_drag = None
-            if self._m1 is None:
-                self._m1 = p
-                self._m2 = None
-                self._measure_creating = True
-                self._measure_moved = False
-                self._measure_preview_point = p
-            elif self._m2 is None:
-                self._m2, _ = self._snap_point(self._m1, p)
-                self._measure_creating = False
-                self._measure_preview_point = None
-            else:
-                self._m1 = p
-                self._m2 = None
-                self._measure_creating = True
-                self._measure_moved = False
-                self._measure_preview_point = p
+            m = {"id": self._measure_next_id, "type": "dist",
+                 "points": [p], "active": True}
+            self._measure_next_id += 1
+            for other in self._measures:
+                other["active"] = False
+            self._measures.append(m)
+            self._measure_creating = m["id"]
+            self._measure_moved = False
+            self._measure_preview_point = p
 
             # 直线量测：A/B 一确定就立刻刷新灰度剖面（实时）
             self._refresh_line_profile_live()
@@ -2366,12 +2656,25 @@ class App(tk.Tk):
             return
 
         if t == "angle":
-            if len(self._ang) >= 3:
-                self._ang = [p]
+            act = self._active_measure(types=("angle",))
+            if act is not None and len(act["points"]) >= 3:
+                # 已完成的角度保持不动，点击开始一条新角度量测。
+                for other in self._measures:
+                    other["active"] = False
+                m = {"id": self._measure_next_id, "type": "angle",
+                     "points": [p], "active": True}
+                self._measure_next_id += 1
+                self._measures.append(m)
+            elif act is None:
+                for other in self._measures:
+                    other["active"] = False
+                m = {"id": self._measure_next_id, "type": "angle",
+                     "points": [p], "active": True}
+                self._measure_next_id += 1
+                self._measures.append(m)
             else:
-                if self._ang:
-                    p, _ = self._snap_point(self._ang[-1], p)
-                self._ang.append(p)
+                p, _ = self._snap_point(act["points"][-1], p)
+                act["points"].append(p)
 
             self._redraw_marks()
 
@@ -2394,46 +2697,54 @@ class App(tk.Tk):
             )
             return
 
-        # 直线量测：A 已定、B 未定时，鼠标移动即实时刷新灰度剖面
-        if t == "dist" and self._m1 is not None and self._m2 is None:
-            p, _ = self._snap_point(self._m1, self._cv_to_orig(e.x, e.y))
-            self._measure_moved = self._measure_creating
-            self._measure_preview_point = p
-            self._draw_dist_preview(p)
-            return
+        # 直线量测：新建中（A 已定、B 未定）时，鼠标移动即实时刷新灰度剖面
+        if t == "dist" and self._measure_creating is not None:
+            m = self._measure_by_id(self._measure_creating)
+            if m is not None:
+                p, _ = self._snap_point(m["points"][0], self._cv_to_orig(e.x, e.y))
+                self._measure_moved = True
+                self._measure_preview_point = p
+                self._draw_dist_preview(p)
+                return
 
-        # 已确定 A/B 时拖动任一端点，图片、距离和灰度曲线同步更新。
+        # 拖动已有量测的端点，图片、距离和灰度曲线同步更新。
         if t == "dist" and self._measure_drag is not None:
-            p = self._cv_to_orig(e.x, e.y)
-            if self._measure_drag == 0 and self._m2 is not None:
-                p, _ = self._snap_point(self._m2, p)
-                self._m1 = p
-            elif self._measure_drag == 1 and self._m1 is not None:
-                p, _ = self._snap_point(self._m1, p)
-                self._m2 = p
-            self._m2_preview = None
-            self._refresh_profile_after_image_measure_change()
-            self._redraw_marks()
+            m = self._measure_by_id(self._measure_drag[0])
+            if m is not None and len(m["points"]) >= 2:
+                idx = self._measure_drag[1]
+                p = self._cv_to_orig(e.x, e.y)
+                other = m["points"][1 - idx]
+                p, _ = self._snap_point(other, p)
+                m["points"][idx] = p
+                self._m2_preview = None
+                self._refresh_profile_after_image_measure_change()
+                self._redraw_marks()
 
     def _cv_hover(self, e):
         """单击 A 后无需按住鼠标，也持续预览 A→光标的灰度曲线。"""
         if (self.running or self._orig_bgr is None or self._tool() != "dist"
-                or self._measure_creating or self._measure_drag is not None
-                or self._m1 is None or self._m2 is not None):
+                or self._measure_creating is not None
+                or self._measure_drag is not None):
+            return
+        m = self._active_measure(types=("dist",))
+        if m is None or len(m["points"]) != 1:
             return
         if not self._canvas_point_inside_image(e.x, e.y):
             return
-        p, _ = self._snap_point(self._m1, self._cv_to_orig(e.x, e.y))
+        p, _ = self._snap_point(m["points"][0], self._cv_to_orig(e.x, e.y))
         self._measure_preview_point = p
         self._draw_dist_preview(p)
 
     def _cv_release(self, e):
-        if self._measure_creating:
-            if self._measure_moved and self._m1 is not None:
-                p, _ = self._snap_point(self._m1, self._cv_to_orig(e.x, e.y))
-                if p != self._m1:
-                    self._m2 = p
-            self._measure_creating = False
+        if self._measure_creating is not None:
+            m = self._measure_by_id(self._measure_creating)
+            if (m is not None and self._measure_moved
+                    and len(m["points"]) >= 1):
+                p, _ = self._snap_point(
+                    m["points"][0], self._cv_to_orig(e.x, e.y))
+                if p != m["points"][0]:
+                    m["points"].append(p)
+            self._measure_creating = None
             self._measure_moved = False
             self._measure_preview_point = None
             self._m2_preview = None
@@ -2443,14 +2754,14 @@ class App(tk.Tk):
 
         if self._measure_drag is not None:
             # Button release 也取一次最终坐标，避免松开时漏掉最后一个 motion 事件。
-            if self._orig_bgr is not None and self._m1 is not None and self._m2 is not None:
+            m = self._measure_by_id(self._measure_drag[0])
+            if (self._orig_bgr is not None and m is not None
+                    and len(m["points"]) >= 2):
+                idx = self._measure_drag[1]
                 p = self._cv_to_orig(e.x, e.y)
-                if self._measure_drag == 0:
-                    p, _ = self._snap_point(self._m2, p)
-                    self._m1 = p
-                else:
-                    p, _ = self._snap_point(self._m1, p)
-                    self._m2 = p
+                other = m["points"][1 - idx]
+                p, _ = self._snap_point(other, p)
+                m["points"][idx] = p
                 self._refresh_profile_after_image_measure_change()
                 self._redraw_marks()
             self._measure_drag = None
@@ -2564,9 +2875,15 @@ class App(tk.Tk):
 
     def _draw_dist_preview(self, target):
         """A 已定、鼠标移动中：画 A→光标 的临时连线与实时剖面。"""
+        m = self._measure_by_id(self._measure_creating) \
+            if self._measure_creating is not None else None
+        if m is None:
+            m = self._active_measure(types=("dist",))
+        if m is None or not m["points"]:
+            return
         self._redraw_marks()
 
-        ax, ay = self._m1
+        ax, ay = m["points"][0]
         bx, by = target
 
         a = self._orig_to_cv(ax, ay)
@@ -2606,24 +2923,53 @@ class App(tk.Tk):
                 self._m2_preview = None
 
     def _draw_dist(self):
-        if self._m1 is None:
+        dists = [m for m in self._measures if m["type"] == "dist"]
+
+        if not dists:
             self.lbl_roi_info.configure(
                 text="直线量测：依次单击 A、B 两点；接近水平/竖直自动吸附。",
                 foreground="#555555"
             )
             return
 
-        ax, ay = self._m1
+        # 先画非激活的（细、淡），激活的由下方按原样式加粗重画，处于最上层。
+        for m in dists:
+            if m.get("active") or len(m["points"]) < 2:
+                continue
+            ax, ay = m["points"][0]
+            bx, by = m["points"][1]
+            a = self._orig_to_cv(ax, ay)
+            b = self._orig_to_cv(bx, by)
+            self.cv_orig.create_line(
+                a[0], a[1], b[0], b[1],
+                fill="#8fb8e8",
+                width=1,
+                tags="ovl"
+            )
+            self._marker(ax, ay, "#cfe2f7", "#8fb8e8", radius=3)
+            self._marker(bx, by, "#cfe2f7", "#8fb8e8", radius=3)
+
+        act = self._active_measure(types=("dist",))
+
+        if act is None:
+            self.lbl_roi_info.configure(
+                text="直线量测：依次单击 A、B 两点；接近水平/竖直自动吸附。",
+                foreground="#555555"
+            )
+            return
+
+        pts = act["points"]
+        ax, ay = pts[0]
         self._marker(ax, ay, "#33aaff", "#0066ff")
 
-        if self._m2 is None:
+        if len(pts) == 1:
             self.lbl_roi_info.configure(
                 text="直线量测：A 已确定，请单击 B。",
                 foreground="#aa5500"
             )
             return
 
-        bx, by = self._m2
+        bx, by = pts[1]
 
         a = self._orig_to_cv(ax, ay)
         b = self._orig_to_cv(bx, by)
@@ -2631,7 +2977,7 @@ class App(tk.Tk):
         self.cv_orig.create_line(
             a[0], a[1], b[0], b[1],
             fill="#0066ff",
-            width=2,
+            width=3,
             tags="ovl"
         )
         self._marker(bx, by, "#33aaff", "#0066ff")
@@ -2719,11 +3065,13 @@ class App(tk.Tk):
                 self.var_profile_pos.set(str(x))
 
         else:
-            # 直线剖面：优先用已定的 A/B；鼠标拖动预览时用 preview 端点
+            # 直线剖面：取当前激活的量测端点；鼠标拖动预览时用 preview 端点
             if preview is None:
                 preview = getattr(self, "_m2_preview", None)
-            a = self._m1
-            b = self._m2 if self._m2 is not None else preview
+            m = self._active_measure(types=("dist",))
+            a = m["points"][0] if m is not None and len(m["points"]) >= 1 else None
+            b = (m["points"][1] if m is not None and len(m["points"]) >= 2
+                 else preview)
 
             if a is None or b is None:
                 self._line_profile_data = None
@@ -3060,11 +3408,14 @@ class App(tk.Tk):
         self._profile_pick = None
         self._profile_drag = None
         # 曲线端点与图片 A/B 是同一份量测状态；清除曲线时同步移除
-        # 原图连线，避免用户看到已经失效的旧距离。
-        self._m1 = None
-        self._m2 = None
+        # 当前激活的直线量测（其它量测保留），避免用户看到失效的旧距离。
+        act = self._active_measure(types=("dist",))
+        if act is not None:
+            self._measures.remove(act)
+        if self._measures:
+            self._measures[-1]["active"] = True
         self._measure_drag = None
-        self._measure_creating = False
+        self._measure_creating = None
         self._measure_moved = False
         self._measure_preview_point = None
         self._m2_preview = None
@@ -3159,11 +3510,13 @@ class App(tk.Tk):
                     tags="prof"
                 )
 
-    def _angle_result(self):
-        if len(self._ang) < 3:
+    def _angle_result(self, m=None):
+        if m is None:
+            m = self._active_measure(types=("angle",))
+        if m is None or len(m["points"]) < 3:
             return None
 
-        (ax, ay), (vx, vy), (cx, cy) = self._ang[:3]
+        (ax, ay), (vx, vy), (cx, cy) = m["points"][:3]
 
         ux, uy = ax - vx, ay - vy
         wx, wy = cx - vx, cy - vy
@@ -3182,18 +3535,58 @@ class App(tk.Tk):
 
 
     def _draw_angle(self):
-        if not self._ang:
+        angs = [m for m in self._measures if m["type"] == "angle"]
+
+        if not angs:
             self.lbl_roi_info.configure(
                 text="角度量测：A 端点 → 顶点 V → C 端点。",
                 foreground="#555555"
             )
             return
 
-        a = self._ang[0]
+        # 先画非激活的（细、淡），激活的角度由下方按原样式重画，处于最上层。
+        for m in angs:
+            if m.get("active"):
+                continue
+            pts = m["points"]
+            a = self._orig_to_cv(*pts[0])
+            if len(pts) >= 2:
+                vc = self._orig_to_cv(*pts[1])
+                self.cv_orig.create_line(
+                    a[0], a[1], vc[0], vc[1],
+                    fill="#e8c9a8",
+                    width=1,
+                    tags="ovl"
+                )
+                if len(pts) >= 3:
+                    cc = self._orig_to_cv(*pts[2])
+                    self.cv_orig.create_line(
+                        vc[0], vc[1], cc[0], cc[1],
+                        fill="#a8cbe8",
+                        width=1,
+                        tags="ovl"
+                    )
+            for p in pts:
+                cx, cy = self._orig_to_cv(*p)
+                self.cv_orig.create_oval(
+                    cx - 3, cy - 3, cx + 3, cy + 3,
+                    outline="#b08850", width=1, tags="ovl"
+                )
+
+        act = self._active_measure(types=("angle",))
+        if act is None:
+            self.lbl_roi_info.configure(
+                text="角度量测：A 端点 → 顶点 V → C 端点。",
+                foreground="#555555"
+            )
+            return
+
+        pts = act["points"]
+        a = pts[0]
         self._marker(*a, "#ffcc66", "#cc6600")
 
-        if len(self._ang) >= 2:
-            v = self._ang[1]
+        if len(pts) >= 2:
+            v = pts[1]
 
             ac = self._orig_to_cv(*a)
             vc = self._orig_to_cv(*v)
@@ -3206,9 +3599,9 @@ class App(tk.Tk):
             )
             self._marker(*v, "#ff6666", "#cc0000", radius=5)
 
-        if len(self._ang) >= 3:
-            c = self._ang[2]
-            vc = self._orig_to_cv(*self._ang[1])
+        if len(pts) >= 3:
+            c = pts[2]
+            vc = self._orig_to_cv(*pts[1])
             cc = self._orig_to_cv(*c)
 
             self.cv_orig.create_line(
@@ -3219,7 +3612,7 @@ class App(tk.Tk):
             )
             self._marker(*c, "#66ccff", "#0066cc")
 
-            result = self._angle_result()
+            result = self._angle_result(act)
             if result:
                 deg, l1, l2 = result
 
@@ -3405,9 +3798,6 @@ class App(tk.Tk):
                      "候选分数用于排序，不是百分比准确率。\n"
                      "保存识别过程时会输出每一行和每一列的分页曲线及 points.csv。\n")
 
-
-
-
         lines.append("每图比例尺：在已分析文件列表双击图片设置，标定按图保存；修改后只重算该图的 nm 统计。\n")
         lines.append("方波或 PR 样本比较统一使用 Baseline 对比入口，首页只显示实际测量。\n")
         self._show_doc("参数说明", "\n".join(lines))
@@ -3515,7 +3905,7 @@ class App(tk.Tk):
         self._queue_job = self.after(80, self._drain_queue)
 
     # -----------------------------------------------------------------
-    # Misc
+    # 外部入口与窗口生命周期（Baseline 窗口 / 过程图 / 输出目录 / 关闭）
     # -----------------------------------------------------------------
 
     def _open_baseline(self):
@@ -3646,11 +4036,16 @@ def run_selftest():
             lines.append(f"manifest={payload['process_manifest']}")
             morph = payload["stats"]["morphology"]
             thresholds = morph.get("thresholds") or {}
+            # 形状阈值 + CD 众数；wave 阈值已随周期起伏功能移除，不再输出。
+            thr_txt = f"shape {thresholds.get('shape'):.2f}" if thresholds.get("shape") is not None else "shape 无"
+            cd_mode = thresholds.get("cd_mode")
+            if cd_mode is not None:
+                thr_txt += f"/cd_mode {cd_mode:.2f}"
             lines.append(
                 "classification ok: "
                 f"avg={morph['classification']['label_cn']}, "
                 f"counts={morph.get('classification_counts')}, "
-                f"thresholds=shape {thresholds.get('shape'):.2f}/wave {thresholds.get('wave'):.2f}, "
+                f"thresholds={thr_txt}, "
                 f"sigma_noise={morph.get('noise_sigma_nm')}, "
                 f"cd_mode={morph.get('cd_mode_nm')}"
             )
@@ -3705,4 +4100,15 @@ def gui_main():
             ctypes.windll.shcore.SetProcessDpiAwareness(1)
         except (AttributeError, OSError):
             pass
-    App().mainloop()
+    app = App()
+    try:
+        # 打包环境/源码目录下均尝试加载 app_icon.ico；失败不影响启动。
+        icon = os.path.join(
+            os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__)),
+            "app_icon.ico",
+        )
+        if os.path.isfile(icon):
+            app.iconbitmap(icon)
+    except Exception:
+        pass
+    app.mainloop()
