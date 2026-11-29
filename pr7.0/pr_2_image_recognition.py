@@ -1,8 +1,10 @@
 # -*- coding: utf-8 -*-
-"""PR profile analyzer v6.3 — 图像识别模块。
+"""pr_2_image_recognition -- 图像识别模块（PR profile analyzer v8.5.2）。
 
 包含：Unicode 安全的图像读写（支持 png/jpg/bmp/tif 等常见格式）、
 预处理、binary 粗定位、几何提议、动态规划精修与整图/ROI 检测管线。
+
+依赖方向（单向）：pr_1_config -> 本模块 -> pr_3_contour_calc。
 """
 
 import csv
@@ -15,26 +17,35 @@ from datetime import datetime
 import cv2
 import numpy as np
 
-from pr_1_config import (ALPHA,
-    AXIS_MARGIN_B, AXIS_MARGIN_L,
+from pr_1_config import (
     AUTO_CD_ESTIMATE_PX, AUTO_CD_TOLERANCE_PX,
     BOTTOM_PULL_WEAK,
-    DEBUG_OUTPUT, GEOMETRIC_EDGE_SMOOTH,
-    GEOMETRIC_MIN_EDGE_RESPONSE, GEOMETRIC_MIN_RUN_PX,
-    GEOMETRIC_PROFILE_SMOOTH, GEOMETRIC_ROW_END_RATIO,
-    GEOMETRIC_ROW_START_RATIO, GEOMETRIC_TRACE_DISTANCE_PENALTY,
-    GEOMETRIC_TRACE_STEP_RATIO, INPUT_DIR, INPUT_GLOBS,
+    DEBUG_OUTPUT, ENABLE_ASYMMETRIC_HEAD_TRIM,
+    ENABLE_BIG_PILLAR_MODE, ENABLE_BRIGHT_BAND_MODE,
+    ENABLE_FOOT_EXTEND_EVIDENCE,
+    BRIGHT_BAND_ROW_FRAC, BRIGHT_BAND_MIN_ROWS,
+    BRIGHT_BAND_SEAM_DROP, BRIGHT_BAND_MIN_BLOCKS,
+    BRIGHT_BAND_CAP_EXTRA, BRIGHT_BAND_MAX_PITCH_PX,
+    ENABLE_GRADIENT_FOOT_CLIP, ENABLE_PROFILE_FIT_PATH,
+    ENABLE_SUBPIXEL_MEASURE,
+    ENABLE_TOP_V_NOTCH_FIX,
+    ENABLE_WIDE_TOP_SHRINK, FOOT_DROP_GRAY_GATE,
+    GEOMETRIC_EDGE_SMOOTH, GEOMETRIC_MIN_EDGE_RESPONSE,
+    GEOMETRIC_MIN_RUN_PX, GEOMETRIC_PROFILE_SMOOTH,
+    GEOMETRIC_ROW_END_RATIO, GEOMETRIC_ROW_START_RATIO,
+    GEOMETRIC_TRACE_DISTANCE_PENALTY, GEOMETRIC_TRACE_STEP_RATIO,
+    GRADIENT_FOOT_CLIP_MAX, HEAD_TRIM_SCAN_ROWS,
+    INPUT_DIR, INPUT_GLOBS,
     MAX_TRACE_GAP, MIN_ASPECT_RATIO, MIN_AVG_WIDTH, MIN_COLUMN_HEIGHT,
-    PANEL_W, PILLAR_POLARITY, PR_COLORS, REFINE_RADIUS_PX,
-    LINE_THICKNESS, OUTPUT_SUBDIR, STEP_HELP,
+    OUTPUT_SUBDIR, PILLAR_POLARITY, PR_COLORS, PROFILE_FIT_MAX_RESID,
+    PROFILE_FIT_MIN_CONTRAST, PROFILE_FIT_RADIUS_PX,
+    PROFILE_FIT_STRENGTH_SCALE, REFINE_RADIUS_PX,
+    STEP_HELP, SUBPIX_MAX_SHIFT_PX, TOP_EXTEND_GAIN_GATE,
+    TOP_RESCUE_GATE, TOP_RESCUE_PULL,
+    TOP_WEAK_ABS_GATE, TOP_KEEP_SEED_ENABLED,
+    BOTTOM_SUBPIX_TOL_PX, BOTTOM_SUBPIX_MIN_GAIN_STRENGTH,
+    ENABLE_BOTTOM_SUBPIX_RECONCILE,
     read_image_scale, validate_scale,
-    ENABLE_TOP_V_NOTCH_FIX, ENABLE_ASYMMETRIC_HEAD_TRIM,
-    TOP_EXTEND_GAIN_GATE, HEAD_TRIM_SCAN_ROWS,
-    TOP_RESCUE_PULL, TOP_RESCUE_GATE,
-    ENABLE_WIDE_TOP_SHRINK,
-    ENABLE_FOOT_EXTEND_EVIDENCE, FOOT_DROP_GRAY_GATE,
-    ENABLE_GRADIENT_FOOT_CLIP, GRADIENT_FOOT_CLIP_MAX,
-    BATCH_FAILURE_LOG, ENABLE_BIG_PILLAR_MODE,
 )
 from pr_3_contour_calc import (analyze_columns, export_boundaries, render_combined,
                              render_main_image, write_stats_file,
@@ -71,6 +82,22 @@ def smooth_1d(data, kernel_size):
     if k <= 1:
         return arr.flatten()
     return cv2.GaussianBlur(arr, (k, 1), 0).flatten()
+
+
+def _longest_true_run(mask):
+    """布尔序列中最长连续 True 段长度（bright_band 条带行判定用）。"""
+    if mask is None or len(mask) == 0:
+        return 0
+    best = 0
+    cur = 0
+    for v in mask:
+        if v:
+            cur += 1
+            if cur > best:
+                best = cur
+        else:
+            cur = 0
+    return best
 
 
 def normalize_01(data, percentile=99.0):
@@ -271,7 +298,7 @@ def _main_row_activity(gray, prefer_upper=True):
     lag = max(8, min(20, int(round(h * 0.03))))
     med_row = np.percentile(residual, 55, axis=1)
     mask_b = residual > med_row[:, None]
-    # v8.0.0 横向亮带惩罚：柱是行内多个分离亮块；顶部/底部横向亮带（电极条、
+    # 横向亮带惩罚：柱是行内多个分离亮块；顶部/底部横向亮带（电极条、
     # 信息条、连片亮层）的亮段横跨大半个行宽，不是柱结构。亮段宽度占比 ≥50%
     # 的行按占比线性压低活动度（最低 0.25），避免主段被亮带抢占
     # （A671318-01M-2 柱区在图幅下部，顶部亮带曾被误选为柱区）。
@@ -1225,7 +1252,7 @@ def _detect_columns_geometric(gray, roi_mode=False, y_hint=None):
 
 
 # =====================================================================
-# 单柱 y 范围 + 逐行侧壁追踪
+# 精修辅助（侧壁 DP 路径 / 帽沿重建 / 工件限界 / 行列修复工具）
 # =====================================================================
 
 
@@ -1563,6 +1590,72 @@ def _wall_path_curved(response, seed, radius, lower=0, upper=None, kappa=0.03):
     return path, strength, valid
 
 
+def _wall_path_profile_fit(response, seeds, radius, lower=0, upper=None, gray=None):
+    """第三候选边缘路径：逐行灰度剖面 sigmoid 拟合，50% 灰度点=亚像素边缘。
+
+    response 仅用于取行号范围与窗口钳位（与 _wall_path_curved 同形签名），
+    灰度剖面取自 gray（原始灰度，非梯度场）。对粗定位 seed ±radius 窗内
+    剖面拟合 tanh 归一化模型（erf≈tanh(1.2027x·2/π)，纯 numpy），H/L 为
+    窗内 90%/10% 分位灰度；质量门不过的行 valid=False、strength=0，
+    仲裁时天然落选回退现役路径。
+    """
+    response = np.asarray(response, dtype=np.float32)
+    n = response.shape[0]
+    path = np.asarray(seeds, dtype=np.float32).copy()
+    strength = np.zeros(n, dtype=float)
+    valid = np.zeros(n, dtype=bool)
+    if gray is None or n < 1:
+        return path, strength, valid
+    gray = np.asarray(gray, dtype=np.float32)
+    width = gray.shape[1]
+    lo = np.broadcast_to(np.maximum(0, lower), (n,)).astype(float)
+    hi = np.broadcast_to(np.minimum(width - 1, width - 1 if upper is None else upper), (n,)).astype(float)
+    seeds = np.clip(np.asarray(seeds, dtype=np.float32), lo, hi)
+    r = int(max(2, min(radius, PROFILE_FIT_RADIUS_PX)))
+    for y in range(n):
+        xc = int(np.rint(seeds[y]))
+        xs0, xs1 = max(0, xc - r), min(width - 1, xc + r)
+        if xs1 - xs0 < 2 * r - 1:
+            continue  # 窗口贴边不拟合
+        prof = gray[y, xs0:xs1 + 1].astype(np.float64)
+        k = len(prof)
+        L, H = float(np.percentile(prof, 10)), float(np.percentile(prof, 90))
+        if H - L < PROFILE_FIT_MIN_CONTRAST:
+            continue
+        t = (prof - L) / (H - L)
+        x = (np.arange(k) - (xc - xs0)).astype(np.float64)
+        # 拟合 (x0, w)：t ≈ 0.5·(1+tanh(z))，z=(x−x0)/w；
+        # 解析梯度 + 恒定步长下降（初值=种子位置/2px），收敛即停。
+        x0, wsc = float(np.clip(seeds[y] - xs0, 1, k - 2)), 2.0
+        for _ in range(60):
+            z = (x - x0) / wsc
+            th = np.tanh(z)
+            e = 0.5 * (1.0 + th) - t
+            gw = -2.0 * (1.0 - th * th) / wsc
+            g_x0 = 2.0 * float(np.dot(e, gw))
+            g_w = 2.0 * float(np.dot(e, th * (1.0 - th * th) * (x - x0))) / wsc
+            nx0 = float(np.clip(x0 - 0.5 * np.sign(g_x0) * min(abs(g_x0), 1.0), 0.5, k - 1.5))
+            nw = float(np.clip(wsc - 0.05 * g_w, 0.6, 8.0))
+            if abs(nx0 - x0) < 1e-4 and abs(nw - wsc) < 1e-4:
+                x0, wsc = nx0, nw
+                break
+            x0, wsc = nx0, nw
+        xf = xs0 + x0
+        # 残差门 + 偏移门：拟合形不是干净台阶（相对残差大）或偏离
+        # DP 粗定位过远（可能是邻柱/伪影），该行弃用。
+        resid = float(np.sqrt(np.mean((0.5 * (1.0 + np.tanh((x - x0) / wsc)) - t) ** 2)))
+        if resid > PROFILE_FIT_MAX_RESID:
+            continue
+        if abs(xf - seeds[y]) > SUBPIX_MAX_SHIFT_PX:
+            continue
+        # 拟合强度：对比度 × 陡峭度（wsc 越小边越锐），除以
+        # PROFILE_FIT_STRENGTH_SCALE 折算到 DP 响应量纲参与择优。
+        strength[y] = (H - L) / (max(wsc, 0.6) * PROFILE_FIT_STRENGTH_SCALE)
+        path[y] = float(np.clip(xf, max(lo[y], seeds[y] - radius), min(hi[y], seeds[y] + radius)))
+        valid[y] = True
+    return path, strength, valid
+
+
 def _arbitrate_wall(old_path, old_st, new_path, new_st, eps=0.05, min_run=3, max_ratio=0.6):
     """逐行仲裁：新路证据更强且粗糙度不增的行才采纳，孤立段丢弃。
 
@@ -1596,6 +1689,131 @@ def _arbitrate_wall(old_path, old_st, new_path, new_st, eps=0.05, min_run=3, max
     out_p[adopt] = new_path[adopt]
     out_s[adopt] = new_st[adopt]
     return out_p, out_s, adopt, ratio
+
+
+def _resync_subpix(rows_int, sub_rows, rows_pre=None):
+    """修复链后按 int(y) 对齐重同步亚像素轨道（v8.5.0 双轨机制）。
+
+    修复函数只改整数轨道，亚像素轨道按同 y 行跟随：行数一致时逐行替换
+    x；行数不一致（修复删行/补行）时按 y 匹配——已删行丢弃、新补行用
+    邻行亚像素边缘线性插值；对齐比例过低时整体放弃（返回 None，pr_3
+    自动回退整数轨道）。
+    rows_pre 提供修复前整数快照时，同 y 行的 int 边缘平移量同步加到
+    亚像素边缘（修复平移 x 时双轨一致跟随）。
+    v8.5.2：修复链（帽区收缩/顶部缺口平滑等）按灰度证据"收缩重建"行宽
+    而非平移，旧亚像素值失据；且删行属正常修复（trim/截断），旧 95%
+    双向行数门会误杀整轨。改为：行数门放宽（int 行 95% 有源、sub 行
+    保留过半），输出前逐行一致性校验——亚像素边缘偏离新 int 边缘 >2px
+    或行宽差 >1.5px 的行回退新 int 边缘（与 _sync_subpix 容差一致，
+    保证守卫通过，不再整轨置 None）。
+    """
+    if not rows_int or not sub_rows:
+        return None
+    pre_map = None
+    if rows_pre is not None:
+        try:
+            pre_map = {int(r[0]): (float(r[1]), float(r[2])) for r in rows_pre}
+        except Exception:
+            pre_map = None
+    out = None
+    if len(rows_int) == len(sub_rows):
+        if all(int(r[0]) == int(s[0]) for r, s in zip(rows_int, sub_rows)):
+            out = []
+            for r, s in zip(rows_int, sub_rows):
+                da = db = 0.0
+                if pre_map is not None:
+                    p = pre_map.get(int(r[0]))
+                    if p is not None:
+                        da = float(r[1]) - p[0]
+                        db = float(r[2]) - p[1]
+                out.append((int(s[0]), float(s[1]) + da, float(s[2]) + db))
+    if out is None:
+        sub_map = {int(s[0]): (float(s[1]), float(s[2])) for s in sub_rows}
+        matched = sum(1 for r in rows_int if int(r[0]) in sub_map)
+        # 缺失行全部位于 sub 覆盖范围之外（首/尾连续延展，共识脚/仲裁
+        # 补行的正常形态）时直接放行，交由插值分支补行；散布中段的缺失
+        # 才要求 95% 匹配（防双轨大面积错位）。
+        missing = [int(r[0]) for r in rows_int if int(r[0]) not in sub_map]
+        sub_ys = sub_map.keys()
+        pure_ext = (not missing
+                    or all(yy > max(sub_ys) for yy in missing)
+                    or all(yy < min(sub_ys) for yy in missing))
+        if not pure_ext and (matched < max(4, int(0.95 * len(rows_int)))
+                             or matched < 0.5 * len(sub_rows)):
+            return None
+        out = []
+        for y, a, b in rows_int:
+            pair = sub_map.get(int(y))
+            if pair is None:
+                # 新补行：取两侧最近已同步行的亚像素边缘插值；单侧缺失时
+                # 用该侧最近行平移（int 边缘差保持双轨一致）。
+                lower = max((k for k in sub_map if k < int(y)), default=None)
+                upper = min((k for k in sub_map if k > int(y)), default=None)
+                if lower is None and upper is None:
+                    return None
+                if lower is None:
+                    ka = sub_map[upper]
+                    out.append((int(y), ka[0] + (a - b), ka[1]))
+                    continue
+                if upper is None:
+                    ka = sub_map[lower]
+                    out.append((int(y), ka[0], ka[1] + (b - a)))
+                    continue
+                la, lb = sub_map[lower]
+                ua, ub = sub_map[upper]
+                t = (int(y) - lower) / float(upper - lower)
+                out.append((int(y), la + (ua - la) * t, lb + (ub - lb) * t))
+            else:
+                da = db = 0.0
+                if pre_map is not None:
+                    p = pre_map.get(int(y))
+                    if p is not None:
+                        da = float(a) - p[0]
+                        db = float(b) - p[1]
+                out.append((int(y), pair[0] + da, pair[1] + db))
+    # v8.5.2 逐行一致性校验：修复链"收缩宽度"时旧亚像素值失据，
+    # 偏离超限行回退新 int 边缘（精度让位于有效性）。
+    for i, (r, s) in enumerate(zip(rows_int, out)):
+        ra, rb = float(r[1]), float(r[2])
+        if (abs(float(s[1]) - ra) > 2.0 or abs(float(s[2]) - rb) > 2.0
+                or abs((float(s[2]) - float(s[1])) - (rb - ra)) > 1.5):
+            out[i] = (int(s[0]), ra, rb)
+    return out
+
+
+def _sync_subpix(col):
+    """后处理链末端兜底守卫：亚像素轨道不过关即置 None（pr_3 回退 int）。
+
+    检查：与 ranges 行数一致、y 严格单调不减、x 在柱 left/right 范围
+    容差内（±2px）、每行亚像素宽与整数宽差 <=1.5px（防错位数据）。
+    """
+    sub = col.get("ranges_subpix")
+    rows = col.get("ranges")
+    if not sub or not rows or len(sub) != len(rows):
+        col["ranges_subpix"] = None
+        return col
+    try:
+        ys = [int(r[0]) for r in rows]
+        if any(sy != y for sy, y in zip((int(s[0]) for s in sub), ys)):
+            col["ranges_subpix"] = None
+            return col
+        if any(ys[i] > ys[i + 1] for i in range(len(ys) - 1)):
+            col["ranges_subpix"] = None
+            return col
+        lo = float(col.get("left", -1e9)) - 2.0
+        hi = float(col.get("right", 1e9)) + 2.0
+        for s, r in zip(sub, rows):
+            a, b = float(s[1]), float(s[2])
+            if not (lo <= a <= hi and lo <= b <= hi):
+                col["ranges_subpix"] = None
+                return col
+            if abs((b - a) - (float(r[2]) - float(r[1]))) > 1.5:
+                col["ranges_subpix"] = None
+                return col
+    except Exception:
+        col["ranges_subpix"] = None
+        return col
+    return col
 
 
 def _rebuild_cap_profile(rows, gray, sign, image_width):
@@ -1727,7 +1945,7 @@ def _shrink_len(widths, med):
     return max(2, min(6, n))
 
 
-def med_w_ok(widths, med):
+def _med_w_ok(widths, med):
     """宽顶渐降判据总门。"""
     if widths[0] < 0.72 * med or widths[0] >= med:
         return False
@@ -1771,12 +1989,12 @@ def _trim_head_artifact_rows(rows, gray):
             ref = cand
     if ref < 6:
         return rows
-    # v6.2.1 P1-B2：宽顶渐降（横线帽残留，PEB110C_-0.06um PR5）。
+    # 宽顶渐降（横线帽残留，PEB110C_-0.06um PR5）。
     # 首行宽 >=0.72*med 且 <med，其后数行单调不增且总降幅 >=0.12*med：
     # 顶部吸在亮帽上沿斜切下来；真实 T-top 帽沿宽 > med 不触发，窄顶不触发。
     if ENABLE_WIDE_TOP_SHRINK:
         w_med_all = float(np.median(widths))
-        if len(widths) >= 8 and med_w_ok(widths, w_med_all):
+        if len(widths) >= 8 and _med_w_ok(widths, w_med_all):
             tail_w = widths[_shrink_len(widths, w_med_all)]
             for k in range(_shrink_len(widths, w_med_all)):
                 y_, a_, b_ = rows[k]
@@ -1815,7 +2033,7 @@ def _trim_head_artifact_rows(rows, gray):
             removed += 1
             scan = min(scan, len(out) - 1)
             continue
-        # v6.2.1 P1-A：按左右边缘与下一行的差分决定收缩侧，避免对单侧
+        # 按左右边缘与下一行的差分决定收缩侧，避免对单侧
         # 外扩行做对称误切（缺口成因之一）。
         ny, na_, nb_ = out[min(i + 1, len(out) - 1)]
         dl = a - na_
@@ -1835,7 +2053,7 @@ def _trim_head_artifact_rows(rows, gray):
 
 
 def _smooth_top_notches(rows, med_w):
-    """回填柱顶 V 形凹陷行（头部缺口修复，v6.2.1 P1-A）。
+    """回填柱顶 V 形凹陷行（头部缺口修复）。
 
     顶部各行左右边缘由侧壁 DP 独立估计，个别行会比两侧邻行都窄，
     经 build_contour 连线后形成 V 形缺口。真实圆顶单调变宽、T-top
@@ -2122,7 +2340,7 @@ def _extend_rows_checked(rows, gray, new_foot_y):
 
 
 def _fill_row_gaps(cols, max_gap_ratio=0.20, min_gap=4):
-    """断行填补（v7.1.0）：柱体纵向应连续，追踪中途丢失的行按邻行线性插值补齐。
+    """断行填补：柱体纵向应连续，追踪中途丢失的行按邻行线性插值补齐。
 
     几何行追踪在柱身对比度局部降低时会丢行，ranges 出现 y 跳跃，表现为
     "柱子中间断开"（A671318-01M-4）。此处按跳跃跨度做线性插值补齐；
@@ -2154,11 +2372,14 @@ def _fill_row_gaps(cols, max_gap_ratio=0.20, min_gap=4):
             c["ranges"] = out
             c["contour"] = build_contour(out)
             c["gap_filled"] = filled
+            # v8.5.2：插值补行同步亚像素轨道（按新整数行 y 插值补行）
+            if c.get("ranges_subpix"):
+                c["ranges_subpix"] = _resync_subpix(out, c["ranges_subpix"])
     return cols
 
 
 def _merge_fragment_columns(cols, gray=None, width_ratio=0.45, max_gap=3):
-    """碎片柱合并（v7.1.0）。
+    """碎片柱合并。
 
     柱体对比度局部降低时追踪会把一根柱切成若干窄条（A671318-01M-4 出现
     2~4px 宽的碎片，表现为"柱子中间断开"）。宽度 < ratio×柱群中位宽、且与
@@ -2219,7 +2440,7 @@ def _merge_fragment_columns(cols, gray=None, width_ratio=0.45, max_gap=3):
 
 
 def _split_wide_columns_by_seam(cols, gray, width_factor=1.5, min_contrast=8.0):
-    """宽柱暗缝拆分（v8.0.0，触发条件 1.5×中位宽）。
+    """宽柱暗缝拆分（触发条件 1.5×中位宽）。
 
     相邻柱粘连时会被追踪成一根宽柱（A671318-01M-2 柱宽呈 60~64 与 36~47
     双峰交替，宽柱实为两根粘连）。宽度 > factor×中位宽的柱，在其 x 区间内沿柱高统计
@@ -2302,7 +2523,7 @@ def _split_wide_columns_by_seam(cols, gray, width_factor=1.5, min_contrast=8.0):
 
 
 def _drop_structurally_invalid(cols, gray, max_h_ratio=0.40, max_width_cv=0.40):
-    """无效结构剔除（v7.1.0，针对 A575082 via 单孔）。
+    """无效结构剔除（针对 A575082 via 单孔）。
 
     PR 柱阵的高度不超过图像高度的约 40%，且柱身宽度沿高度不应剧烈变化。
     同时满足"过高（>40% 图高）+ 宽度 CV 大（>0.40）"的"柱"实际是把衬底或
@@ -2335,7 +2556,7 @@ def _drop_structurally_invalid(cols, gray, max_h_ratio=0.40, max_width_cv=0.40):
 
 
 def _align_bottoms_to_consensus(cols, gray):
-    """柱底共识延伸（v7.1.0）：同一排柱的底边应落在同一衬底界面。
+    """柱底共识延伸：同一排柱的底边应落在同一衬底界面。
 
     多个收缩守卫（衬底亮带回收、底部离群收缩、梯度脚尾裁剪）叠加时，个别柱
     底会被提到明显高于同伴的位置（"底部靠上"，A4BY067/A4CD536）。此处把高于
@@ -2367,6 +2588,122 @@ def _align_bottoms_to_consensus(cols, gray):
             c["y_bottom"] = int(new_rows[-1][0])
             c["bottom_source"] = "bottom_consensus_ext"
             c["contour"] = build_contour(new_rows)
+            # v8.5.2：延展同步亚像素轨道（尾部补行走插值分支）
+            if c.get("ranges_subpix"):
+                c["ranges_subpix"] = _resync_subpix(new_rows, c["ranges_subpix"])
+    return cols
+
+
+def _reconcile_bottoms_subpixel(cols, gray):
+    """整数底 vs 亚像素底证据末端仲裁（v8.5.1，A4BY067/A68D024）。
+
+    后处理链上三个收缩守卫与共识延伸都只看整数 y_bottom；v8.5.0 起亚像素
+    轨道另存 bottom_subpixel（亚像素 DP 底，含梯度证据）。两者偏差大时以
+    谁为准此前无仲裁——A4BY067 全 12 柱 bottom_subpixel≈170 而整数底 159
+    （全员一致偏高，共识救不了）；A68D024 列7 亚像素 166.8 而整数底 175
+    （偏低伸进衬底）。本守卫在链末端（共识延伸之后）做双向协调：
+    - 延展分支（整数偏高 >= BOTTOM_SUBPIX_TOL_PX）：用 _extend_rows_checked
+      向下延展到亚像素底（该函数自带逐行灰度校验，不会拖尾进衬底）；
+    - 收缩分支（整数偏低 >= max(TOL, 6%×柱高)）：底部多出行的宽度须无
+      footing 展宽特征（<= 柱身中位宽×1.1）才收缩，防误伤真实底部展宽。
+    两条分支均同步修 ranges_subpix / coarse_ranges / contour / y_proj，
+    标记 bottom_source = subpix_reconcile_ext / subpix_reconcile_clip。
+    """
+    if (not ENABLE_BOTTOM_SUBPIX_RECONCILE) or gray is None or not cols:
+        return cols
+    g = np.asarray(gray, dtype=np.float32)
+    h = g.shape[0]
+    for c in cols:
+        b_sub = c.get("bottom_subpixel")
+        rows = c.get("ranges")
+        if b_sub is None or not rows or len(rows) < 8:
+            continue
+        try:
+            b_sub = float(b_sub)
+        except (TypeError, ValueError):
+            continue
+        yb = int(c["y_bottom"])
+        yt = int(c["y_top"])
+        height = yb - yt
+        if height < MIN_COLUMN_HEIGHT or yb >= h - 2:
+            continue
+        med_w = float(np.median([float(r[2]) - float(r[1]) for r in rows]))
+        if b_sub - yb >= BOTTOM_SUBPIX_TOL_PX:
+            # 整数底偏高：向亚像素底延展。_extend_rows_checked 的衬底参照
+            # 取柱脚下方 3~10px 均值，柱脚展宽坡+衬底亮带场景（A4BY067）
+            # 参照被亮带抬高，渐变坡上 |m-sub|<8 提前断；此处改用保守双
+            # 判据逐行延展：与柱身下部基线差 <=25（柱体连续）且与衬底平台
+            # 灰度（柱底下方 8~16px）差 >=12（未融入衬底）。
+            target = int(round(b_sub))
+            if target <= yb or target >= h - 1:
+                continue
+            n_r = len(rows)
+            seg = rows[max(0, n_r - max(3, n_r // 4)):]
+            base_vals = [float(np.median(g[int(y), int(a) + 2:int(b) - 1]))
+                         for y, a, b in seg if float(b) - float(a) > 3]
+            base_v = float(np.median(base_vals)) if base_vals else None
+            plat_vals = [float(np.median(g[yy, int(rows[-1][1]) + 1:int(rows[-1][2])]))
+                         for yy in range(min(h - 1, yb + 8), min(h, yb + 17))]
+            plat_v = float(np.median(plat_vals)) if plat_vals else None
+            new_rows = list(rows)
+            for yy in range(yb + 1, min(target, h - 2) + 1):
+                m_row = float(np.median(g[yy, int(rows[-1][1]) + 1:int(rows[-1][2])]))
+                if base_v is not None and abs(m_row - base_v) > 25.0:
+                    break
+                if plat_v is not None and m_row - plat_v < 12.0:
+                    break
+                new_rows.append((int(yy), rows[-1][1], rows[-1][2]))
+            if len(new_rows) == len(rows):
+                new_rows = None
+            if new_rows and len(new_rows) > len(rows):
+                c["ranges"] = new_rows
+                c["y_bottom"] = int(new_rows[-1][0])
+                c["bottom_source"] = "subpix_reconcile_ext"
+                c["contour"] = build_contour(new_rows)
+                # v8.5.2 修复：延展分支补行同步进亚像素轨道（沿用亚像素
+                # 末行边缘），此前只过滤未补行 → 行数不一致 → 守卫置 None。
+                if c.get("ranges_subpix"):
+                    sub_ext = list(c["ranges_subpix"])
+                    last_sub = sub_ext[-1]
+                    for yy in range(int(last_sub[0]) + 1, c["y_bottom"] + 1):
+                        sub_ext.append((int(yy), float(last_sub[1]), float(last_sub[2])))
+                    c["ranges_subpix"] = _resync_subpix(new_rows, sub_ext)
+                if c.get("coarse_ranges"):
+                    c["coarse_ranges"] = [r for r in c["coarse_ranges"]
+                                          if int(r[0]) <= c["y_bottom"]] or c["ranges"]
+                proj = np.zeros(h, dtype=np.float32)
+                ys_ = [int(r[0]) for r in new_rows]
+                proj[ys_] = [float(r[2] - r[1]) for r in new_rows]
+                c["y_proj"] = proj
+        elif yb - b_sub >= max(BOTTOM_SUBPIX_TOL_PX, 0.06 * height):
+            # 整数底偏低：底部多出行无展宽特征才收缩（防误伤 footing）
+            target = int(round(b_sub))
+            if target <= yt + MIN_COLUMN_HEIGHT - 1 or target >= yb:
+                continue
+            extra = [r for r in rows if int(r[0]) > target]
+            if not extra:
+                continue
+            widths_extra = [float(r[2]) - float(r[1]) for r in extra]
+            if max(widths_extra) > 1.1 * med_w:
+                continue  # 底部展宽（footing 特征），不收缩
+            new_rows = [r for r in rows if int(r[0]) <= target]
+            if len(new_rows) < MIN_COLUMN_HEIGHT:
+                continue
+            c["ranges"] = new_rows
+            c["y_bottom"] = int(new_rows[-1][0])
+            c["bottom_source"] = "subpix_reconcile_clip"
+            c["contour"] = build_contour(new_rows)
+            if c.get("ranges_subpix"):
+                # v8.5.2：过滤后用 _resync_subpix 重同步（亚像素行 y 与
+                # 整数行 y 可能错位，纯过滤会行数不齐 → 守卫置 None）。
+                c["ranges_subpix"] = _resync_subpix(new_rows, c["ranges_subpix"])
+            if c.get("coarse_ranges"):
+                c["coarse_ranges"] = [r for r in c["coarse_ranges"]
+                                      if int(r[0]) <= target] or new_rows
+            proj = np.zeros(h, dtype=np.float32)
+            ys_ = [int(r[0]) for r in new_rows]
+            proj[ys_] = [float(r[2] - r[1]) for r in new_rows]
+            c["y_proj"] = proj
     return cols
 
 
@@ -2544,6 +2881,10 @@ def _clip_gradient_foot_tails(cols, gray=None):
         col["y_bottom"] = int(new_rows[-1][0])
         col["contour"] = build_contour(new_rows)
         col["bottom_source"] = "gradient_foot_clip"
+        # v8.5.2：截断同步亚像素轨道（否则行数不齐 → 守卫置 None）
+        if col.get("ranges_subpix"):
+            sub_fix = [s for s in col["ranges_subpix"] if int(s[0]) <= cut]
+            col["ranges_subpix"] = _resync_subpix(new_rows, sub_fix)
     return cols
 
 
@@ -2692,6 +3033,201 @@ def _merge_flat_block_pillars(cols, gray):
                    for c in new_cols):
                 continue
             new_cols.append(col)
+    return sorted(new_cols, key=lambda c: c["center_x"])
+
+
+def _merge_bright_band_pillars(cols, gray):
+    """顶部亮条带连帽模式（A69P886-3-6）：横贯亮条带与柱帽连成一体。
+
+    特征：图上半区存在横贯全宽的亮条带（行中值高 + 行最长亮段占比
+    >=BRIGHT_BAND_ROW_FRAC），条带下方挂着数根带横向宽帽的柱子，帽
+    顶与条带连通 → Otsu 掩码列投影在条带 y 范围呈全宽实心段，既有
+    种子列把"条带+多帽+缝"粘成 1~2 个超宽块（A69P886 基线：5 柱互
+    相重叠、PR3/PR4 无亚像素）。本分支在条带+帽行带内按列中值找帽
+    间暗缝，缝间亮段即柱帽，逐帽合成候选（merged_from="bright_band"）
+    交 refine 流水精修帽形（_horizontal_artifact_limit 钳顶窗 +
+    _trim_head_artifact_rows + _wall_path_curved T-top 曲率 DP）。
+    防误触门：条带位于上半区且下方有暗沟道、缝数>=2、帽亮段数
+    >=BRIGHT_BAND_MIN_BLOCKS、亮段宽度一致（CV<0.35）、既有 cols 覆盖
+    条带下方带的柱数<=1 或存在超宽柱（好图不进分支）。
+    """
+    if not ENABLE_BRIGHT_BAND_MODE or gray is None:
+        return cols
+    g = np.asarray(gray, dtype=np.float32)
+    h, w = g.shape
+    med = np.median(g, axis=1)
+    # ---- 门2: 上半区找横贯亮条带（行中值高 + 行亮段占比达标）----
+    # 可能有多条候选亮带（帽顶亮边 + 衬底表面亮线）。衬底亮线更亮更
+    # 连贯（A69P886: 帽带 y130-139 frac0.61、衬底带 y200-210 frac0.65），
+    # 但真正的"条带连帽"带在图上方。取最上方的合格带。
+    bands = []
+    run_a = None
+    frac_thr = float(BRIGHT_BAND_ROW_FRAC)
+    for y in range(0, int(0.5 * h)):
+        row = g[y]
+        mx = _longest_true_run(row > 105.0)
+        is_band = (med[y] > 105.0) and (mx >= frac_thr * w)
+        if is_band and run_a is None:
+            run_a = y
+        elif not is_band and run_a is not None:
+            if y - run_a >= int(BRIGHT_BAND_MIN_ROWS):
+                bands.append((run_a, y - 1))
+            run_a = None
+    if run_a is not None and int(0.5 * h) - run_a >= int(BRIGHT_BAND_MIN_ROWS):
+        bands.append((run_a, int(0.5 * h) - 1))
+    band = bands[0] if bands else None
+    if band is None:
+        return cols
+    ba, bb = band
+    band_med = float(np.median(med[ba:bb + 1]))
+    # ---- 门3: 条带下方存在暗沟道（帽/柱与衬底之间的谷）----
+    # 行中值含亮柱贡献，谷被抬高；改用行 25 分位（沟道+柱间暗区主导）
+    # 判定条带下方是否真的存在更暗的沟道层。
+    below_q25 = np.percentile(g[bb + 1:min(h, bb + 21)], 25, axis=1)
+    band_q25 = float(np.percentile(g[ba:bb + 1], 25))
+    if below_q25.size == 0 or float(np.median(below_q25)) > band_q25 - 12.0:
+        return cols
+    # ---- 门4: 既有种子列失败/粘连才介入（好图不进分支）----
+    zone_top = bb + int(BRIGHT_BAND_CAP_EXTRA)
+    zone_bot = min(h - 1, bb + int(0.35 * h))
+    covering = [c for c in cols
+                if int(c["y_top"]) <= zone_bot and int(c["y_bottom"]) >= ba]
+    # 既有列覆盖带内柱数 >=3 且无超宽粘连柱 → 好图不介入。63Q 型：
+    # 种子列 y 范围偏窄没盖住条带（covering 空），但 8 根独立窄柱
+    # 已是可用结果，本分支切分反而破坏 → 按全列集合同样把关。
+    check_set = covering if covering else list(cols)
+    if len(check_set) >= 3:
+        ws = sorted(int(c["right"]) - int(c["left"]) + 1 for c in check_set)
+        med_w = ws[len(ws) // 2]
+        if med_w < 2.2 * MIN_AVG_WIDTH:
+            return cols
+        # 柱间互相重叠（x 区间交叠）= 粘连失败特征，介入切分；
+        # 正常密排柱（A4BY067 12柱）互不重叠不触发。
+        cs = sorted(check_set, key=lambda c: int(c["left"]))
+        ov_pairs = [(a, b) for a, b in zip(cs, cs[1:])
+                    if int(a["right"]) > int(b["left"]) + 2]
+        if not ov_pairs:
+            return cols
+        # 搭接且存在超宽粘连柱才介入。A69P886 型失败 = (285,541)
+        # 257px 巨柱横跨两根真柱 + 缝（>=1.8×中位宽）；63Q 型仅相邻
+        # 普通柱轻微搭接（max/med 1.2）不算失败，不介入。
+        if max(ws) < med_w * 1.8:
+            return cols
+    elif covering:
+        ws = sorted(int(c["right"]) - int(c["left"]) + 1 for c in covering)
+        med_w = ws[len(ws) // 2]
+        if len(covering) >= 2 and med_w < 2.2 * MIN_AVG_WIDTH:
+            return cols
+    # ---- 切分: 柱身行带列剖面主导（帽间缝在柱身 y 范围最暗、对比最强）----
+    # 条带行内缝只轻微变暗（A69P886 实测条带对比 ~15 vs 柱身对比 ~25+），
+    # 且 SEM 量测标注（白线/文字，饱和 255 与黑边）常叠加在帽区，故：
+    # 1) 柱身行带 = 条带下沿 +8 到 +60（帽高约 10-20px，柱身缝最深）；
+    # 2) 标注列（饱和白/深黑竖线贯穿）用邻列中值修复；
+    # 3) Otsu 取亮段=柱身，间隔 <=12px 的相邻段合并（柱内纹理分裂）；
+    # 4) 相邻柱段中点为缝中心，柱 x 范围向缝中心扩展。
+    body_a = min(h - 1, bb + 8 + int(BRIGHT_BAND_CAP_EXTRA))
+    body_b = min(h - 1, bb + 60)
+    if body_b - body_a < 12:
+        return cols
+    colmed = np.median(g[body_a:body_b + 1], axis=0)
+    k = ensure_odd(max(3, int(0.01 * w)), 3, 15)
+    sm = np.convolve(colmed, np.ones(k) / k, mode="same")
+    # 标注列修复：整列饱和白占比高或深黑占比高的列用邻列中值替换
+    sat_frac = np.mean(g[body_a:body_b + 1] >= 250, axis=0)
+    blk_frac = np.mean(g[body_a:body_b + 1] <= 30, axis=0)
+    for x in range(w):
+        if sat_frac[x] > 0.15 or blk_frac[x] > 0.15:
+            lo = sm[max(0, x - k - 2):max(0, x - 2)]
+            hi = sm[x + 3:min(w, x + k + 3)]
+            alt = np.concatenate([lo, hi]) if (lo.size + hi.size) else None
+            if alt is not None and alt.size:
+                sm[x] = float(np.median(alt))
+    otsu_t, _ = cv2.threshold(sm.astype(np.uint8), 0, 255,
+                              cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    if otsu_t <= 0:
+        return cols
+    cand = sm >= float(otsu_t)
+    segs = []
+    i = 0
+    while i < w:
+        if cand[i]:
+            j = i
+            while j < w and cand[j]:
+                j += 1
+            if j - i >= 12:
+                segs.append((i, j - 1))
+            i = j
+        else:
+            i += 1
+    # 合并柱内纹理分裂的相邻亮段（间隔 <=12px）
+    merged = []
+    for s0, s1 in segs:
+        if merged and s0 - merged[-1][1] <= 12:
+            merged[-1][1] = s1
+        else:
+            merged.append([s0, s1])
+    blocks = [tuple(m) for m in merged]
+    if len(blocks) < int(BRIGHT_BAND_MIN_BLOCKS):
+        return cols
+    # ---- 门5: 柱亮段宽度一致（密排柱阵列特征，允许首尾贴边裁切柱窄/宽）----
+    bws = [r - l + 1 for l, r in blocks]
+    inner = bws[1:-1] if len(bws) >= 3 else bws
+    bw_med = float(np.median(inner))
+    if bw_med < MIN_AVG_WIDTH or bw_med > float(BRIGHT_BAND_MAX_PITCH_PX):
+        return cols
+    if len(inner) >= 2 and (max(inner) > 2.5 * bw_med
+                            or float(np.std(inner) / max(1.0, bw_med)) > 0.35):
+        return cols
+    # ---- 合成: 柱亮段以缝中心扩展 → 矩形候选 ----
+    # y_top 从条带上沿起（帽顶=条带内亮边）；y_bottom 沿柱 x 带向下扫
+    # 行中值首次跌破条带中值 0.72 的行（衬底界面），封顶 bb+60。
+    # 去重方向与 flat_block 相反：进本分支的前提是既有种子列已失败
+    # （跨缝粘连/两柱并一柱），故与候选冲突的既有列一律压制（删除），
+    # 再追加候选交 refine 精修；若压制后合成数 <BRIGHT_BAND_MIN_BLOCKS
+    # 则整体放弃、原样返回（不破坏既有结果）。
+    synth = []
+    for bi, (L, R) in enumerate(blocks):
+        if bi == 0:
+            eL = 0
+        else:
+            eL = (blocks[bi - 1][1] + L) // 2 + 1
+        if bi == len(blocks) - 1:
+            eR = w - 1
+        else:
+            eR = (R + blocks[bi + 1][0]) // 2
+        if eR - eL + 1 < MIN_AVG_WIDTH:
+            continue
+        ytop = max(0, ba - 2)
+        body_rows = np.median(g[bb + 1:min(h, bb + 61), eL:eR + 1], axis=1)
+        ybot = min(h - 1, bb + 60)
+        for idx, v in enumerate(body_rows):
+            if float(v) < 0.72 * band_med:
+                ybot = bb + idx
+                break
+        if ybot - ytop + 1 < MIN_COLUMN_HEIGHT:
+            continue
+        ys = np.arange(ytop, ybot + 1)
+        new_rows = [(int(y), int(eL), int(eR)) for y in ys]
+        synth.append({
+            "left": int(eL), "right": int(eR),
+            "center_x": int(round((eL + eR) * 0.5)),
+            "y_top": int(ys[0]), "y_bottom": int(ys[-1]),
+            "ranges": new_rows,
+            "contour": build_contour(new_rows),
+            "merged_from": "bright_band",
+        })
+    if len(synth) < int(BRIGHT_BAND_MIN_BLOCKS):
+        return cols
+    drop = set()
+    for ci, c in enumerate(cols):
+        cw = max(1, int(c["right"]) - int(c["left"]) + 1)
+        for s in synth:
+            if (min(int(c["right"]), s["right"])
+                    - max(int(c["left"]), s["left"])) >= cw // 3:
+                drop.add(ci)
+                break
+    new_cols = [c for ci, c in enumerate(cols) if ci not in drop]
+    new_cols.extend(synth)
     return sorted(new_cols, key=lambda c: c["center_x"])
 
 
@@ -2847,13 +3383,14 @@ def _align_column_tops_bottoms(cols, gray):
             if nf < int(rows[0][0]) + MIN_COLUMN_HEIGHT - 1:
                 continue
             if nf < int(col["y_bottom"]):
+                rows_pre = list(rows)
                 new_rows = [(y, a, b) for y, a, b in rows if y <= nf]
             else:
                 # P1-C: 柱脚行宽 + 灰度证据校验，防矩形拖尾
                 new_rows = (_extend_rows_checked(rows, gray, nf)
                             if ENABLE_FOOT_EXTEND_EVIDENCE else None)
                 if new_rows is None:
-                    # v6.5 共识延展兜底：共识脚由 >=3 根柱交叉验证，非单柱
+                    # 共识延展兜底：共识脚由 >=3 根柱交叉验证，非单柱
                     # 拖尾；灰度证据校验失败（A68D PR6 真实深脚）时按
                     # 柱身平台宽度补行，深度受柱高比例上限约束。
                     gap = nf - int(col["y_bottom"])
@@ -2868,6 +3405,17 @@ def _align_column_tops_bottoms(cols, gray):
             if len(new_rows) < 8:
                 continue
             col["ranges"] = new_rows
+            # v8.5.2 修复：截断/延展分支同步重建亚像素轨道（此前只改整数
+            # 轨道，subpix 行数与 ranges 不一致 → _sync_subpix 整体置 None，
+            # 全部柱退回整数测量）。截断时 sub_rows 先按 y 过滤再 resync
+            #（直接传 97 行 sub 会因双向 95% 匹配门不过而整体放弃）。
+            if col.get("ranges_subpix"):
+                sub_rows_fix = col["ranges_subpix"]
+                if nf < int(col["y_bottom"]):
+                    sub_rows_fix = [s for s in sub_rows_fix if int(s[0]) <= nf]
+                    col["ranges_subpix"] = _resync_subpix(new_rows, sub_rows_fix, rows_pre)
+                else:
+                    col["ranges_subpix"] = _resync_subpix(new_rows, sub_rows_fix)
             col["y_top"] = int(new_rows[0][0])
             col["y_bottom"] = int(new_rows[-1][0])
             col["contour"] = build_contour(new_rows)
@@ -2899,7 +3447,9 @@ def _align_column_tops_bottoms(cols, gray):
             continue
         if new_foot == foot:
             continue
-        if new_foot < foot:
+        truncated = new_foot < foot
+        if truncated:
+            rows_pre = list(rows)
             new_rows = [(y, a, b) for y, a, b in rows if y <= new_foot]
         elif ENABLE_FOOT_EXTEND_EVIDENCE:
             # P1-C: 柱脚行宽 + 灰度证据校验，防矩形拖尾
@@ -2915,12 +3465,25 @@ def _align_column_tops_bottoms(cols, gray):
         if len(new_rows) < 8:
             continue
         col["ranges"] = new_rows
+        # v8.5.2 修复：离群柱截断/延展分支同步重建亚像素轨道（同共识分支；
+        # 截断时先按 y 过滤 sub_rows 避免双向 95% 匹配门不过）。
+        if col.get("ranges_subpix"):
+            sub_rows_fix = col["ranges_subpix"]
+            if truncated:
+                sub_rows_fix = [s for s in sub_rows_fix if int(s[0]) <= new_foot]
+                col["ranges_subpix"] = _resync_subpix(new_rows, sub_rows_fix, rows_pre)
+            else:
+                col["ranges_subpix"] = _resync_subpix(new_rows, sub_rows_fix)
         col["y_top"] = int(new_rows[0][0])
         col["y_bottom"] = int(new_rows[-1][0])
         col["contour"] = build_contour(new_rows)
         changed = True
     return cols
 
+
+# =====================================================================
+# 精修主流程与极性仲裁（单柱精修 + 亮/暗候选评分胜出）
+# =====================================================================
 
 
 def _refine_binary_columns(columns, filtered, sign, gray=None):
@@ -2944,7 +3507,7 @@ def _refine_binary_columns(columns, filtered, sign, gray=None):
         for side, seed_y, direction in (("top", y0, 1), ("bottom", y1, -1)):
             xs = np.arange(x0, max(x0 + 1, x1 + 1))
             if side == "top":
-                # v6.5：首轮顶窗放宽（5r/2,26 -> 4r,32），真实顶边距种子
+                # 首轮顶窗放宽（4r,32），真实顶边距种子
                 # 更远时首轮即可命中，减少 binary_fallback 头部缺失。
                 up_r, dn_r = min(4 * radius, 32), min(radius, 5)
             else:
@@ -2973,16 +3536,20 @@ def _refine_binary_columns(columns, filtered, sign, gray=None):
                     new_strength = float(np.median(strengths2[valid2]))
                     med_pos2 = float(np.median((pos2 + lo)[valid2]))
                     moved_up = (prev_med_pos - med_pos2) >= 2.0
-                    # v6.2.1 P1-B：门限降到 TOP_EXTEND_GAIN_GATE；扩窗后路径
-                    # 整体上移且强度不降也算真实顶边证据，放行（去横线残留）。
+                    # 门限为 TOP_EXTEND_GAIN_GATE；扩窗后路径整体上移且强度
+                    # 不降也算真实顶边证据，放行（去横线残留）。v8.5.1：旁路
+                    # 追加绝对强度下限——顶部证据本身很弱时（TOP_WEAK_ABS_GATE
+                    # 以下），上移只是吸向柱外弱横向特征（A68D024 footing
+                    # 顶部外扩），一律阻断。
                     if (new_strength < TOP_EXTEND_GAIN_GATE * prev_strength
-                            and not (moved_up and new_strength >= 0.95 * prev_strength)):
+                            and not (moved_up and new_strength >= 0.95 * prev_strength
+                                     and new_strength >= TOP_WEAK_ABS_GATE)):
                         break  # 扩窗无收益：保留上一轮，阻断吸附
                 pos, strengths, valid = pos2, strengths2, valid2
             for x, y, strength, ok in zip(xs, pos + lo, strengths, valid):
                 cap_points.append({"side": side, "x": float(x), "y": float(y),
                                    "strength": float(strength), "valid": bool(ok), "source": "column_gradient"})
-            # v6.5 亮带守卫复核：钳位把顶窗压得过窄（up_r<6）时，钳位 DP
+            # 亮带守卫复核：钳位把顶窗压得过窄（up_r<6）时，钳位 DP
             # 可能错过真顶；在不越过亮带底的前提下以 artifact_top_limit 为
             # 上界再跑一次宽窗，取有效列更多且中位强度更高者。
             if (side == "top" and artifact_top_limit > 0 and up_r < 6
@@ -3011,7 +3578,7 @@ def _refine_binary_columns(columns, filtered, sign, gray=None):
             source = "column_gradient"
             if side == "top":
                 top_strength = float(np.median(strengths))
-            # v6.4 bottom 弱证据二道闸：底边证据弱时以小 pull 重跑一次，
+            # bottom 弱证据二道闸：底边证据弱时以小 pull 重跑一次，
             # 惩罚向上吸附（基底条带/亮带），防底边被抬高导致 CD 塌缩；
             # 强证据底边不重跑，行为与旧版逐位一致。
             if (side == "bottom" and BOTTOM_PULL_WEAK > 0
@@ -3057,7 +3624,7 @@ def _refine_binary_columns(columns, filtered, sign, gray=None):
                             and abs(float(np.median(vy2)) - c2) > 1.0):
                         valid_y = vy2
                         source = "column_gradient_2nd"
-            # v6.5 顶部弱证据两段式：顶边 DP 全败（binary_fallback）时，
+            # 顶部弱证据两段式：顶边 DP 全败（binary_fallback）时，
             # 以弱向上粘滞 pull 再搜一次；仅当新顶比二值种子更高（y 更小）
             # 且强度不显著变差才采纳，防止下坠假顶。
             if (side == "top" and TOP_RESCUE_PULL > 0 and source == "binary_fallback"):
@@ -3080,6 +3647,12 @@ def _refine_binary_columns(columns, filtered, sign, gray=None):
             col[side + "_source"] = source if supported else "binary_fallback"
         new_top = max(0, int(round(limits[0])))
         new_bottom = min(h - 1, int(round(limits[1])))
+        # v8.5.1 顶部弱证据回退：顶部 DP 绝对强度过低（TOP_WEAK_ABS_GATE
+        # 以下，如 footing 图顶部无明确界面的柱）时，扩窗/救援结果均不可信，
+        # new_top 回退二值种子 y0，防止顶部抓到柱体外。强证据柱不受影响。
+        if TOP_KEEP_SEED_ENABLED and top_strength < TOP_WEAK_ABS_GATE and new_top < y0:
+            new_top = y0
+            col["top_source"] = "top_weak_keep_seed"
         if new_bottom - new_top < MIN_COLUMN_HEIGHT - 1:
             new_top, new_bottom = y0, y1
         ys = np.arange(new_top, new_bottom + 1)
@@ -3089,7 +3662,25 @@ def _refine_binary_columns(columns, filtered, sign, gray=None):
         middle = (seeds_l + seeds_r) * .5
         left, ls, lv = _constrained_edge_path(gx[ys], seeds_l, radius, cell_l, np.floor(middle - 1))
         right, rs, rv = _constrained_edge_path(-gx[ys], seeds_r, radius, np.ceil(middle + 1), cell_r)
-        # v6.4 曲率正则二阶 DP + 逐行仲裁：圆帽拐角/锥形过渡处一阶 DP 被
+        def _abs_redo(coords, sts, vld, seeds, lo_c, hi_c, other_vld):
+            # v8.5.2 单侧弱极性壁重跑（A575082 via undercut / PEB110C-0.06）：
+            # via 孔 undercut 壁是柱-缝-衬底双边缘，梯度极性行间混杂，单一
+            # 符号 DP 一半行无证据（valid 11/226）→ edge_support 0.48 被
+            # pr_3 的 0.6 门整体排除（included_count=0）。本壁 valid 占比
+            # <40% 且对侧 >=70%（确认是单侧问题）时用 |gx| 重跑：极性无关
+            # 边缘跟踪（valid 门按新响应自适应），取 valid 行更多且中位
+            # 强度不降者。
+            if (np.count_nonzero(vld) >= 0.40 * len(vld)
+                    or np.count_nonzero(other_vld) < 0.70 * len(other_vld)):
+                return coords, sts, vld
+            ca, sa, va = _constrained_edge_path(np.abs(gx[ys]), seeds, radius, lo_c, hi_c)
+            if (np.count_nonzero(va) > np.count_nonzero(vld)
+                    and float(np.median(sa)) >= 0.9 * float(np.median(sts))):
+                return ca, sa, va
+            return coords, sts, vld
+        left, ls, lv = _abs_redo(left, ls, lv, seeds_l, cell_l, np.floor(middle - 1), rv)
+        right, rs, rv = _abs_redo(right, rs, rv, seeds_r, np.ceil(middle + 1), cell_r, lv)
+        # 曲率正则二阶 DP + 逐行仲裁：圆帽拐角/锥形过渡处一阶 DP 被
         # 柱身延伸拽直（A63 帽沿）。整段计算 curved 路径后交仲裁器：
         # 仅"证据更强且粗糙度不增"的成段行被采纳，帽区外两路结果几乎
         # 相同，输出与一阶 DP 保持 bit-exact。
@@ -3097,13 +3688,48 @@ def _refine_binary_columns(columns, filtered, sign, gray=None):
             cl, sl, _vl = _wall_path_curved(gx[ys], seeds_l, radius, cell_l, np.floor(middle - 1))
             new_left, new_ls, new_lv, _ = _arbitrate_wall(left, ls, cl, sl)
             if new_lv is not None:
-                left, ls, lv = new_left, new_ls, new_lv
+                left, ls = new_left, new_ls
+                # v8.5.2 修复：new_lv 是采纳行掩码（仅 3~11 行），此前直接
+                # 赋给 lv 把 DP valid（200+ 行）覆盖成 adopt（几行），单侧
+                # 混杂极性壁（A575082 via undercut）edge_support 从 0.9 崩到
+                # 0.05 → included_count=0。lv 应保留 DP 原判并或上采纳行。
+                lv = lv | new_lv
             cr, sr, _vr = _wall_path_curved(-gx[ys], seeds_r, radius, np.ceil(middle + 1), cell_r)
             new_right, new_rs, new_rv, _ = _arbitrate_wall(right, rs, cr, sr)
             if new_rv is not None:
-                right, rs, rv = new_right, new_rs, new_rv
+                right, rs = new_right, new_rs
+                rv = rv | new_rv
         except Exception:
             pass  # 二阶 DP/仲裁异常时保留一阶结果
+        # 第三候选路径（sigmoid 剖面拟合）逐行择优：拟合强度换算后大于
+        # 现役强度的行才采纳亚像素 x，无效行天然保留 DP 结果。
+        if ENABLE_PROFILE_FIT_PATH:
+            try:
+                for side_is_left in (True, False):
+                    coords = left if side_is_left else right
+                    sts = ls if side_is_left else rs
+                    seeds = seeds_l if side_is_left else seeds_r
+                    lo_c, hi_c = (cell_l, np.floor(middle - 1)) if side_is_left else (np.ceil(middle + 1), cell_r)
+                    p3, s3, v3 = _wall_path_profile_fit(gx[ys], seeds, radius, lo_c, hi_c, gray=filtered)
+                    ok = v3 & (s3 > sts) & (np.abs(p3 - coords) <= SUBPIX_MAX_SHIFT_PX)
+                    # 连续 <3 行的孤立采纳视为噪声（与 _arbitrate_wall 同口径）
+                    n3 = len(ok)
+                    i3 = 0
+                    while i3 < n3:
+                        if ok[i3]:
+                            j3 = i3
+                            while j3 + 1 < n3 and ok[j3 + 1]:
+                                j3 += 1
+                            if j3 - i3 + 1 < 3:
+                                ok[i3:j3 + 1] = False
+                            i3 = j3 + 1
+                        else:
+                            i3 += 1
+                    if np.any(ok):
+                        coords[ok] = p3[ok]
+                        sts[ok] = s3[ok]
+            except Exception:
+                pass  # 拟合路径异常时保留 DP 结果
         for coords, seeds, valid in ((left, seeds_l, lv), (right, seeds_r, rv)):
             clipped = (seeds <= 0.5) | (seeds >= w - 1.5)
             if np.mean(clipped) < .1:
@@ -3172,7 +3798,7 @@ def _refine_binary_columns(columns, filtered, sign, gray=None):
             _interp_bad(bad_r, 2, arr[:, 2])
 
             def _mad_spike_rows(w_seq, k=3.0):
-                """v6.4 逐行宽度 MAD 突刺标记：|w−median| > 3×(1.4826·MAD)+1px。
+                """逐行宽度 MAD 突刺标记：|w−median| > 3×(1.4826·MAD)+1px。
 
                 单调台阶豁免：突刺段若与前后行构成单调台阶且累计幅度显著
                 （真实 footing/锥度），保留不剔。
@@ -3207,6 +3833,7 @@ def _refine_binary_columns(columns, filtered, sign, gray=None):
                     i = j + 1
                 return bad
 
+            arr_before = arr.copy()
             spike_rows = _mad_spike_rows(arr[:, 2] - arr[:, 1])
             if np.any(spike_rows):
                 spike_idx = [int(i) for i in np.where(spike_rows)[0]]
@@ -3215,18 +3842,41 @@ def _refine_binary_columns(columns, filtered, sign, gray=None):
             arr[:, 1] = _flatten_wall(arr[:, 1])
             arr[:, 2] = _flatten_wall(arr[:, 2])
             rows = [(int(y), int(a), int(b)) for y, a, b in arr]
+            # v8.5.2 修复：异常行插值/突刺修复/墙平整直接把修复后浮点边缘
+            # 写回亚像素轨道。旧逻辑 da = rows[i][1] - arr[i,1] 比较的是
+            # int 取整前后（恒 <1），真正的插值/平整修正量全部丢失，双轨
+            # 宽度差达 10~34px（A45D609 col2-5）→ _sync_subpix 整轨置 None。
+            if sub_rows and len(sub_rows) == len(rows):
+                for i in range(len(sub_rows)):
+                    sub_rows[i] = (sub_rows[i][0], float(arr[i, 1]), float(arr[i, 2]))
+                    if (abs(float(arr[i, 1]) - float(arr_before[i, 1])) > 2.0
+                            or abs(float(arr[i, 2]) - float(arr_before[i, 2])) > 2.0):
+                        sub_rows[i] = (sub_rows[i][0], float(rows[i][1]), float(rows[i][2]))
         for side, coords, strength, valid in (("left", left, ls, lv), ("right", right, rs, rv)):
             for y, x, st, ok in zip(ys, coords, strength, valid):
                 points.append({"side": side, "x": float(x), "y": float(y), "strength": float(st),
                                "valid": bool(ok), "source": "row_gradient" if ok else "binary_fallback"})
         if gray is not None and len(rows) >= 8:
-            rows = _rebuild_cap_profile(rows, np.asarray(gray), sign, w)
             rows = _trim_head_artifact_rows(rows, np.asarray(gray))
+            rows_pre = list(rows)
+            rows = _rebuild_cap_profile(rows, np.asarray(gray), sign, w)
+            sub_rows = _resync_subpix(rows, sub_rows, rows_pre) or []
+            rows_pre = list(rows)
+            rows = _trim_head_artifact_rows(rows, np.asarray(gray))
+            sub_rows = _resync_subpix(rows, sub_rows, rows_pre) or []
+            rows_pre = list(rows)
             rows = _smooth_top_notches(rows, float(np.median([b - a for _, a, b in rows])))
+            sub_rows = _resync_subpix(rows, sub_rows, rows_pre) or []
+            rows_pre = list(rows)
             rows = _repair_foot_width_drop(rows, np.asarray(gray))
+            sub_rows = _resync_subpix(rows, sub_rows, rows_pre) or []
+            rows_pre = list(rows)
             rows = _repair_foot_ramp_collapse(rows, np.asarray(gray))
-        sub_out = sub_rows if (len(sub_rows) == len(rows)
-                               and all(int(r[0]) == int(s[0]) for r, s in zip(rows, sub_rows))) else None
+            sub_rows = _resync_subpix(rows, sub_rows, rows_pre) or []
+        if not ENABLE_SUBPIXEL_MEASURE:
+            sub_out = None
+        else:
+            sub_out = _resync_subpix(rows, sub_rows) if sub_rows else None
         col.update(ranges=rows, coarse_ranges=original["ranges"], points=points,
                    ranges_subpix=sub_out,
                    left=int(np.floor(left.min())), right=int(np.ceil(right.max())),
@@ -3241,6 +3891,10 @@ def _refine_binary_columns(columns, filtered, sign, gray=None):
         result.append(col)
     return result
 
+
+# =====================================================================
+# 结构级后处理（合并/拆分/对齐/剔除，作用于柱体集合）
+# =====================================================================
 
 
 def _detect_columns(img, binary, aux, roi_mode=False, on_stage=None):
@@ -3288,7 +3942,7 @@ def _detect_columns(img, binary, aux, roi_mode=False, on_stage=None):
             bright_count = len(winner[0]) if winner else 0
             bright_score = best_score
 
-            # v6.5：bright 胜者常含贴边伪柱（M-5: 4 根中 2 根贴边/窄条），
+            # bright 胜者常含贴边伪柱（M-5: 4 根中 2 根贴边/窄条），
             # 直接比较总柱数会把 2 根真暗柱拒掉。改为对比非贴边主体数，
             # 并在 bright 中位柱宽与自动 CD 估计明显冲突（CD hint 冲突）时
             # 收紧分数门，让结构更合理的暗极性候选翻盘。
@@ -3298,7 +3952,7 @@ def _detect_columns(img, binary, aux, roi_mode=False, on_stage=None):
                            and int(c.get("right", w - 1)) < w - 2)
 
             def _cd_hint_conflict(cols_):
-                # v6.5：无用户 CD 先验时改用 bright 胜者的宽度一致性判断——
+                # 无用户 CD 先验时改用 bright 胜者的宽度一致性判断——
                 # bright 柱宽离散大（伪柱混入，M-5: 45/23/20/35）而 dark 候选
                 # 宽度集中（58/56）时，视为结构冲突，允许暗柱数少于亮柱。
                 if not cols_ or not (winner[0] if winner else []):
@@ -3315,7 +3969,7 @@ def _detect_columns(img, binary, aux, roi_mode=False, on_stage=None):
                 return dark_spread < 0.5 * bright_spread
 
             def _overlap_conflict(dc):
-                # v6.5.1：亮/暗两种柱体解释若高度重叠则自相矛盾——同一
+                # 亮/暗两种柱体解释若高度重叠则自相矛盾——同一
                 # x 区间不可能既是亮柱又是暗柱。度量：bright 胜者中
                 # 非贴边柱的柱身被 dark 候选覆盖的平均比例 >50% 时拒绝
                 # dark（A55R144：dark 实为沟道/衬底，把 bright 真柱覆盖
@@ -3361,7 +4015,7 @@ def _detect_columns(img, binary, aux, roi_mode=False, on_stage=None):
                 return True
 
             _run_variant_set(255 - filtered, -1, accept=_accept_dark)
-        # v6.5 Otsu 阈值偏移重试：全场弱分（best_score<4.0）时对胜出极性
+        # Otsu 阈值偏移重试：全场弱分（best_score<4.0）时对胜出极性
         # 补跑 otsu×0.88 / ×1.12 两档阈值（M-5：衬底偏暗使标准 Otsu 把
         # 真柱并进衬底，降阈值可分离），纳入既有 trials 仲裁。
         if best_score < 4.0 and winner is not None:
@@ -3448,11 +4102,13 @@ def _detect_columns(img, binary, aux, roi_mode=False, on_stage=None):
         on_stage("step5_binary_contours.png", coarse_img)
     # P3.2: 宽扁亮块模式（V1 AEX2948）——亮衬底宽扁块阵列合成候选
     cols = _merge_flat_block_pillars(cols, gray)
+    # A69P886: 顶部亮条带连帽模式——条带+多帽粘连时按柱身暗缝切分合成
+    cols = _merge_bright_band_pillars(cols, gray)
     # P3.2: flat_block 图中，远离块带的胜者柱（水印/角标）为伪柱，剔除
-    _fb = [c for c in cols if c.get("merged_from") == "flat_block"]
+    _fb = [c for c in cols if c.get("merged_from") in ("flat_block", "bright_band")]
     if _fb:
         _band_bot = max(c["y_bottom"] for c in _fb)
-        cols = [c for c in cols if c.get("merged_from") == "flat_block"
+        cols = [c for c in cols if c.get("merged_from") in ("flat_block", "bright_band")
                 or int(c["y_top"]) <= _band_bot + 20]
     # P3.1: 大柱特写模式——SE 边缘线对合成宽柱（refine 前追加候选）
     cols = _merge_line_pair_pillars(cols, binary, gray)
@@ -3473,15 +4129,18 @@ def _detect_columns(img, binary, aux, roi_mode=False, on_stage=None):
     cols = _clip_substrate_band_overreach(cols, gray)
     # P3.4: 柱底聚集收缩（DEV+ overlay 区柱底下探限制）
     cols = _shrink_bottom_outliers(cols)
-    # v7.1.0: 断行填补（柱体纵向连续性）→ 柱底共识延伸（底边对齐衬底界面），
+    # 断行填补（柱体纵向连续性）→ 柱底共识延伸（底边对齐衬底界面），
     # 修正"柱中间断开"与"底部偏上"；两者都在收缩守卫之后执行。
     cols = _fill_row_gaps(cols)
-    # v7.1.0: 先按暗缝拆分粘连宽柱，再合并被切碎的窄条碎片柱。
+    # 先按暗缝拆分粘连宽柱，再合并被切碎的窄条碎片柱。
     cols = _split_wide_columns_by_seam(cols, gray)
     cols = _merge_fragment_columns(cols, gray)
-    # v7.1.0: 剔除"过高 + 宽窄剧变"的无效结构（误把衬底/通孔长结构当柱）。
+    # 剔除"过高 + 宽窄剧变"的无效结构（误把衬底/通孔长结构当柱）。
     cols = _drop_structurally_invalid(cols, gray)
     cols = _align_bottoms_to_consensus(cols, gray)
+    # v8.5.1 底边亚像素末端仲裁：整数底与强亚像素底证据双向协调
+    #（延展 A4BY067 型整体偏高 / 收缩 A68D024 列7 型偏低伸进衬底）。
+    cols = _reconcile_bottoms_subpixel(cols, gray)
     # S3 超大柱宽守卫：柱宽 >2×默认精修半径且边缘支持弱（DP 半径封顶
     # 32px 够不到真实侧壁）时，按柱宽比例放大半径对该柱重跑一次精修。
     # 仅当重跑后 edge_support 提高才采纳（防误触 A66 粘连柱——其
@@ -3525,7 +4184,7 @@ def _detect_columns(img, binary, aux, roi_mode=False, on_stage=None):
         # 残柱不可测量）；完整柱即使位于最左/最右也保留。规则：
         # 1) 两端候选中贴边的（left<=1 或 right>=w-2）排除；
         # 2) 若某端没有贴边候选，则回退排除该端最外侧柱（保持旧行为，
-        #    避免单根完整柱无法清场）。v6.5 起回退排除若会清场全部
+        #    避免单根完整柱无法清场）。回退排除若会清场全部
         #    柱（M-5：两根真暗柱都不贴边，双双被回退排除 → 0 柱），
         #    则放弃回退剔除，保留全部柱。
         left_idx = [0]
@@ -3534,25 +4193,30 @@ def _detect_columns(img, binary, aux, roi_mode=False, on_stage=None):
         # 大柱特写图（line_pair 合成）：全图仅 1-2 根宽柱是测量主体，
         # "回退排除最外侧柱"会把仅有的柱全灭（TBS 270/300）。此类图
         # 只排除真正贴边的残柱。
-        big_pillar_img = any(c.get("merged_from") in ("line_pair", "flat_block")
+        big_pillar_img = any(c.get("merged_from") in ("line_pair", "flat_block",
+                                                      "bright_band")
                              for c in cols)
         for side, idx in (("left", left_idx), ("right", right_idx)):
             i = idx[0]
             c = cols[i]
             if int(c["left"]) <= 1 or int(c["right"]) >= w - 2:
-                # P3.2: 贴边 flat_block（V1 左右块）是测量主体，不剔
-                if c.get("merged_from") != "flat_block":
+                # P3.2: 贴边 flat_block（V1 左右块）是测量主体，不剔；
+                # bright_band 同理（A69P886 P1/P5 贴边裁切柱是测量主体）
+                if c.get("merged_from") not in ("flat_block", "bright_band"):
                     drop.add(i)
             elif len(cols) >= 2 and not big_pillar_img:
                 # 该端无贴边残柱：回退排除最外侧柱。
                 drop.add(i)
-        # v6.5 清场保护：若回退剔除会导致 0 柱剩余，则撤销回退剔除
+        # 清场保护：若回退剔除会导致 0 柱剩余，则撤销回退剔除
         # （只保留真正贴边残柱的强制排除），避免真柱被误清。
         if len(drop) >= len(cols):
             drop = {i for i in drop
                     if int(cols[i]["left"]) <= 1 or int(cols[i]["right"]) >= w - 2}
         excluded = [cols[i] for i in sorted(drop)]
         cols = [c for i, c in enumerate(cols) if i not in drop]
+    if ENABLE_SUBPIXEL_MEASURE:
+        for col in cols:
+            _sync_subpix(col)
     for i, col in enumerate(cols, 1):
         col.update(label=i, color=PR_COLORS[(i - 1) % len(PR_COLORS)])
     warning = ""
@@ -3565,7 +4229,10 @@ def _detect_columns(img, binary, aux, roi_mode=False, on_stage=None):
         warning = "柱体主体位于图像下半区（非常规构图），请人工核对结果。"
     elif PILLAR_POLARITY == "auto":
         warning = "自动极性仅由灰度证据推断，请核对柱体与 trench 的语义。"
-    elif any(c["edge_support"] < 0.6 for c in cols):
+    elif any(c["edge_support"] < 0.6 and not (
+            c.get("clipped") and c["edge_support"] >= 0.35) for c in cols):
+        # 贴边裁切柱（clipped）外侧无侧壁，es 天然偏低（A69P886
+        # P1/P5 0.42/0.50），不视为证据不足。
         warning = "部分轮廓梯度证据不足或被图像边界裁切；请检查过程图中的黄色点。"
     hint = _auto_cd_range()
     aux.update(detection_mode="binary_dp_subpixel", detection_variant=variant,
@@ -3595,6 +4262,11 @@ def _offset_columns(columns, dx, dy):
             for y, s, e in col["ranges"]
         ]
         col["contour"] = build_contour(col["ranges"])
+        if col.get("ranges_subpix"):
+            col["ranges_subpix"] = [
+                (y + dy, s + dx, e + dx)
+                for y, s, e in col["ranges_subpix"]
+            ]
         if "coarse_ranges" in col:
             col["coarse_ranges"] = [(y + dy, l + dx, r + dx) for y, l, r in col["coarse_ranges"]]
         for point in col.get("points", []):
@@ -3614,7 +4286,7 @@ def _offset_columns(columns, dx, dy):
 # =====================================================================
 
 def _quality_warnings(columns, meta, limit=20):
-    """v6.4 质量预警：把已有质量信号组装成可读列表（仅报告，不改变识别）。
+    """质量预警：把已有质量信号组装成可读列表（仅报告，不改变识别）。
 
     覆盖：整体置信度低、单柱边缘证据不足、底边二值回退、图像边界截断。
     """
@@ -3648,13 +4320,19 @@ def _output_dir_for(image_path):
     return stem, out_dir
 
 
-def _image_result_folder(image_path):
-    source = os.path.abspath(image_path)
-    folder = os.path.join(os.path.dirname(source), os.path.splitext(os.path.basename(source))[0])
-    os.makedirs(folder, exist_ok=True)
-    return folder
+def banner_from_morphology(morph):
+    """从 build_morphology 结果构造结果图顶部分类横幅参数。
 
-
+    整图分类横幅：来自平均轮廓的多标签分类与各柱计数（pr_2 结果导出与
+    pr_10 批量导出共用，保证两处横幅一致）。无分类时返回 None。
+    """
+    cls = (morph or {}).get("classification") or {}
+    if not cls.get("label_cn"):
+        return None
+    banner = dict(cls)
+    banner["classification_counts"] = (morph or {}).get("classification_counts")
+    banner["thresholds"] = (morph or {}).get("thresholds")
+    return banner
 
 
 def export_detection_outputs(
@@ -3670,7 +4348,7 @@ def export_detection_outputs(
     """
     tag="_tool" / "_user"
     返回 (px_main, stats_data, stats_path)
-    v6.3: 先计算形态学分类，再渲染——结果图顶部带整图 profile 分类横幅。
+    先计算形态学分类再渲染，结果图顶部带整图 profile 分类横幅。
     """
     stem, out_dir = _output_dir_for(image_path) if output_dir is None else (os.path.splitext(os.path.basename(image_path))[0], output_dir)
     os.makedirs(out_dir, exist_ok=True)
@@ -3691,18 +4369,12 @@ def export_detection_outputs(
         "cd_range_px": meta.get("cd_range_px"),
         "cd_observed_px": meta.get("cd_observed_px"),
     })
-    # v6.4 质量预警：低置信度/边缘证据不足/底边回退/边界截断逐条列出。
+    # 质量预警：低置信度/边缘证据不足/底边回退/边界截断逐条列出。
     stats_data["quality_warnings"] = _quality_warnings(columns, meta)
     stats_data["scale"] = scale
 
-    # 整图分类横幅：来自平均轮廓的互斥分类与各柱计数。
-    morph = stats_data.get("morphology") or {}
-    cls = morph.get("classification") or {}
-    banner = None
-    if cls.get("label_cn"):
-        banner = dict(cls)
-        banner["classification_counts"] = morph.get("classification_counts")
-        banner["thresholds"] = morph.get("thresholds")
+    # 整图分类横幅：来自平均轮廓的互斥分类与各柱计数（公共函数，pr_10 共用）。
+    banner = banner_from_morphology(stats_data.get("morphology"))
 
     px_main = render_main_image(img, columns, 1.0, banner=banner)
     nm_main = render_main_image(img, columns, nm_per_px, banner=banner)
@@ -3744,14 +4416,12 @@ def export_detection_outputs(
     return px_main, stats_data, stats_path
 
 
-
-
 class _ProcessImages:
     """各阶段完成即写入同一 test 目录，以运行标识避免整图/ROI/重跑覆盖。"""
 
     def __init__(self, image_path, tag):
         stem = os.path.splitext(os.path.basename(image_path))[0]
-        parent = _image_result_folder(image_path)
+        _stem, parent = _output_dir_for(image_path)
         self.image_path = image_path
         self.tag = tag
         self.run_id = f"{stem}{tag}_{datetime.now():%Y%m%d_%H%M%S_%f}"
@@ -3975,40 +4645,3 @@ def process_image_roi(image_path, roi, on_image=None, scale=None):
     columns = _offset_columns(columns, x0, y0)
     return _finish_detection(image_path, img, columns, None, sub_aux, "_user", process_dir, on_image, scale=scale,
                              local_structure_profile=local_profile, roi=(x0, y0, x1, y1))
-
-
-def batch_process(on_image=None):
-    """批量处理文件夹内所有图（供脚本/GUI 调用的便捷入口）。
-
-    v6.2.1：按 INPUT_GLOBS 扫描（含 PNG）；失败图片逐个记录到
-    BATCH_FAILURE_LOG（文件名 + 异常摘要），便于批量后排查。
-    """
-    tif_files = sorted({
-        p
-        for ext in INPUT_GLOBS
-        for p in glob.glob(os.path.join(INPUT_DIR, ext))
-    })
-
-    ok = 0
-    fail = 0
-    failures = []
-
-    for path in tif_files:
-        try:
-            process_image(path, on_image=on_image)
-            ok += 1
-        except Exception as exc:
-            fail += 1
-            failures.append((path, "%s: %s" % (type(exc).__name__, exc)))
-
-    if failures and BATCH_FAILURE_LOG:
-        try:
-            log_path = os.path.join(INPUT_DIR, BATCH_FAILURE_LOG)
-            with open(log_path, "a", encoding="utf-8") as fh:
-                fh.write("[%s]\n" % datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
-                for path, msg in failures:
-                    fh.write("FAIL %s | %s\n" % (os.path.basename(path), msg))
-        except Exception:
-            pass
-
-    return ok, fail
