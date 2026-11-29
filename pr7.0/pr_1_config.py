@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""PR profile analyzer v8.0.0 — 公共配置模块。
+"""pr_6_main 之外的公共配置模块（PR profile analyzer v8.5.2）。
 
 集中管理全局常量、形貌指标定义、帮助文本与每图比例尺读写。
 所有其他模块（识别、计算、对比、GUI、主入口）统一从本模块读取配置；
@@ -23,7 +23,7 @@ for _env_name in (
 ):
     os.environ.setdefault(_env_name, "1")
 
-APP_VERSION = "8.0.0"
+APP_VERSION = "8.5.2"
 APP_TITLE = f"PR profile analyzer v{APP_VERSION}"
 EXE_NAME = f"PR_profile_analyzer_v{APP_VERSION}"
 
@@ -32,12 +32,11 @@ def application_dir():
     return os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__))
 
 
-# matplotlib 仅用于直线量测灰度剖面与 Baseline 图
+# matplotlib 仅用于直线量测灰度剖面与 Baseline 图（可选依赖：缺失时相关绘图降级）。
+# use("Agg") 需在任何 Figure 创建前生效；pr_4/pr_5 自行按需导入 Figure/FigureCanvasTkAgg。
 try:
     import matplotlib
     matplotlib.use("Agg")
-    from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg  # noqa: F401
-    from matplotlib.figure import Figure  # noqa: F401
 
     # 让曲线标题能正常显示中文（缺少中文字体时 matplotlib 会画成方框）
     matplotlib.rcParams["font.sans-serif"] = [
@@ -59,7 +58,7 @@ INPUT_DIR = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "froz
 INPUT_GLOBS = ("*.tif", "*.tiff", "*.TIF", "*.TIFF",
               "*.png", "*.PNG",
               "*.jpg", "*.jpeg", "*.JPG", "*.JPEG",
-              "*.bmp", "*.BMP")  # v6.2.2 多类型图片支持
+              "*.bmp", "*.BMP")  # 支持 tif/tiff/png/jpg/jpeg/bmp 多类型图片
 OUTPUT_SUBDIR = True
 DEBUG_OUTPUT = True
 # 仅控制 ROI 过程图；自动识别始终输出到 test 文件夹。
@@ -86,27 +85,40 @@ MIN_AVG_WIDTH = 15
 MIN_ASPECT_RATIO = 1.2
 MAX_TRACE_GAP = 8
 
-# ---- v6.2.2 识别迭代回退开关（置 False 逐位回退对应修复）----
+# ---- 识别迭代回退开关（置 False 逐位回退对应修复）----
 ENABLE_TOP_V_NOTCH_FIX = True        # 顶部 V 形凹陷插值回填（头部缺口修复）
 ENABLE_WIDE_TOP_SHRINK = True        # 宽顶渐降收缩（横线帽残留，PEB110C PR5）
 ENABLE_ASYMMETRIC_HEAD_TRIM = True   # head trim 按边缘差分单侧收缩（防对称误切）
-TOP_EXTEND_GAIN_GATE = 1.05          # 顶部 DP 扩窗收益门（v6.5 由 1.08 放宽，减少头部缺失）
+TOP_EXTEND_GAIN_GATE = 1.05          # 顶部 DP 扩窗收益门（由早期 1.08 放宽，减少头部缺失）
 HEAD_TRIM_SCAN_ROWS = 8              # head trim 扫描行数（原 5）
 ENABLE_FOOT_EXTEND_EVIDENCE = True
 ENABLE_GRADIENT_FOOT_CLIP = True
 GRADIENT_FOOT_CLIP_MAX = 4   # 底部延展加灰度证据校验（防拖尾）
 FOOT_DROP_GRAY_GATE = 10.0           # foot 修复灰度差门（原 12.0）
 ENABLE_BIG_PILLAR_MODE = True        # 大柱特写模式（30kx 单柱/双柱 PNG）
-ENABLE_FLAT_BLOCK_EXEMPT = True      # 宽扁亮块豁免（沟槽亮块 PNG）
-ENABLE_TRAPEZOID_GUARD = True        # 梯形台面守卫（跳过 cap/trim 误收缩）
-ENABLE_OVERLAY_DOWNWEIGHT = True     # overlay 白色标注在 DP 中降权
-ENABLE_BOTTOM_2ND_DEPTH_LIMIT = True # 底部二次下探深度限制（防高度虚高）
+# ---- 顶部亮条带连帽模式（A69P886-3-6）：帽顶与横贯亮条带连成一体， ----
+# ---- 既有种子列把"条带+多帽"粘成超宽块时，按帽间暗缝切分合成候选。 ----
+ENABLE_BRIGHT_BAND_MODE = True       # 置 False 逐位回退该分支
+BRIGHT_BAND_ROW_FRAC = 0.45          # 条带行判定：行最长亮段宽/图宽 ≥ 此值
+BRIGHT_BAND_MIN_ROWS = 3             # 条带最小连续行数
+BRIGHT_BAND_SEAM_DROP = 12.0         # 帽间缝相对条带列中值的最小变暗量
+BRIGHT_BAND_MIN_BLOCKS = 3           # 最少帽亮段数
+BRIGHT_BAND_CAP_EXTRA = 6            # 帽顶在条带下沿之下的额外扫描行数
+BRIGHT_BAND_MAX_PITCH_PX = 160       # 柱亮段中位宽上限（px，密排柱阵列）
 BATCH_FAILURE_LOG = "batch_failures.log"  # 批量失败日志文件名；None 关闭
 
-# ---- 通用化：两阶段参数扫描（S2）----
-ENABLE_EXTENDED_SWEEP = True
-EXTENDED_SWEEP_GATE = 3.5
-EXTENDED_SWEEP_MARGIN = 0.15
+# ---- v8.5.0 亚像素测量与第三边缘路径 ----
+# ENABLE_SUBPIXEL_MEASURE=False 时逐位回退 v8.1.0 整数测量路径（CD/LER 等
+# 量值与 8.1.0 完全一致）；True 时形貌量化优先消费 ranges_subpix 浮点轮廓。
+ENABLE_SUBPIXEL_MEASURE = True
+# 第三候选边缘路径：对每行侧壁灰度剖面拟合 sigmoid 模型（50% 灰度点=边缘），
+# 与一阶 DP / 二阶曲率 DP 三路择优；拟合失败的行自动保留 DP 结果。
+ENABLE_PROFILE_FIT_PATH = True
+PROFILE_FIT_RADIUS_PX = 6            # 剖面拟合窗口半宽（px）
+PROFILE_FIT_MIN_CONTRAST = 18.0      # 剖面 (H−L) 最小灰度对比，低于则拟合无效
+PROFILE_FIT_MAX_RESID = 0.22         # 相对残差门：RMS/(H−L) 超过则该行无效
+PROFILE_FIT_STRENGTH_SCALE = 2.4     # 拟合强度 → DP 响应量纲换算分母（实测校准：拟合中位 33.4 / DP 中位 13.9）
+SUBPIX_MAX_SHIFT_PX = 1.0            # 亚像素边缘相对 DP 粗定位的最大偏移
 
 # ---- 比例尺 ----
 SCALE_PIXELS = 100.0
@@ -162,35 +174,46 @@ MORPH_SHAPES = [
 ROUGHNESS_KEYS = {"ler_left_nm", "ler_right_nm", "ler_nm", "lwr_nm"}
 PROFILE_SAMPLES = 401
 
-# ---- v6.3 互斥分类：CD 众数基准与自适应阈值（v6.4 起阈值带上限）----
+# ---- 互斥分类：CD 众数基准与自适应阈值（σ 自适应阈值带上限）----
 MORPH_MODE_BIN_MIN_NM = 0.5     # 众数分箱最小 bin 宽 (nm)
 MORPH_MODE_BIN_RATIO = 0.05     # bin 宽 = max(下限, 该比例 × (P95-P10))
 MORPH_MODE_FLAT_FACTOR = 1.5    # 众数峰计数 < 该倍数 × 中位 bin 计数 → 视为平坦，回退中位数
-MORPH_NOISE_K = 4.0             # 形貌阈值系数：shape_thr = max(下限, min(K × σ_noise, 上限))
+MORPH_NOISE_K = 6.0     # 形貌阈值系数：shape_thr = max(下限, min(K × σ_noise, 上限))；v8.5.2 由 L1 扫描 + LOOCV 定档（2.5→6.0）
 MORPH_SHAPE_FLOOR_NM = 1.0      # 形貌阈值下限 (nm)，与旧 1nm 统计口径一致
 MORPH_SHAPE_CAP_NM = 6.0        # 形貌阈值上限 (nm)：σ 自适应封顶，防高噪声图漏报形貌
 MORPH_SHAPE_CD_RATIO = 0.10     # 形状阈值 CD 归一化：生效阈值 = max(σ自适应阈值, 比例×CD)
 # 各类形貌的单独 CD 比例门槛（缺省用 MORPH_SHAPE_CD_RATIO）。
 # 依据 grey_images 人工标注集标定：正常圆顶柱的顶部圆化、正常柱的锥形底部
 # 展宽都不算缺陷，故这两类门槛高于通用比例；footing 真值实测 0.26~0.29×CD，
-# 0.15 可滤掉底部渐变吸附（0.12×CD）而不伤真 footing。
+# 门槛需滤掉底部渐变吸附而不伤真 footing（v8.5.2 由 L2 扫描 + LOOCV 定档 0.12→0.10，
+# A63M149 真实 footing 0.101×CD 恰在 0.12 门槛下被漏报）。
 MORPH_SHAPE_CD_RATIO_BY_KEY = {
     "top_rounding": 0.30,
-    "footing": 0.12,
+    "footing": 0.10,
 }
-MORPH_TOP_ROUNDING_CD_RATIO = 0.30  # Top-rounding 单独门槛（= 上表 top_rounding 项，兼容旧引用）：顶部圆角亏缺深度(单侧)需 ≥ 该比例×CD
-                                # v6.6 口径：top_rounding_nm 由"等效圆角半径"改为"顶部圆角亏缺
-                                # 深度(单侧)"——半径由面积开方换算会把 2nm 的顶部亏缺放大到 5nm
-                                # 量级，深度口径与 t_top/footing 等其余五类同量级可比；半径仍以
-                                # top_rounding_r_nm 辅助输出。圆顶工艺柱的圆化随 CD 等比缩放，
-                                # 属正常柱形，故该类单独用 CD 比例门槛（正常圆顶实测 0.05~0.10×CD）。
+# top_rounding 单独门槛（= 上表 top_rounding 项）：顶部圆角亏缺深度(单侧)需 ≥ 该比例×CD
+# 口径说明：top_rounding_nm 为"顶部圆角亏缺
+# 深度(单侧)"——半径由面积开方换算会把 2nm 的顶部亏缺放大到 5nm
+# 量级，深度口径与 t_top/footing 等其余五类同量级可比；半径仍以
+# top_rounding_r_nm 辅助输出。圆顶工艺柱的圆化随 CD 等比缩放，
+# 属正常柱形，故该类单独用 CD 比例门槛（正常圆顶实测 0.05~0.10×CD）。
 BOTTOM_PULL_WEAK = 0.3          # 底边弱证据二次搜索的向下粘滞先验（防基底条带吸附）
 RESULT_BANNER_H = 34            # 结果图顶部分类横幅条高度 (px)：扩展画布，不覆盖原图
 TOP_RESCUE_PULL = 0.35          # 顶边弱证据二次搜索的向上粘滞先验（仅 binary_fallback 触发）
 TOP_RESCUE_GATE = 0.85          # 顶边二次搜索采纳门：新路径中位强度 ≥ 该倍数 × 原路径
+# ---- v8.5.2 纳入门槛统一 + 整图主标签逐柱投票 ----
+EDGE_SUPPORT_GATE = 0.6         # 柱纳入 baseline 的 edge_support 门槛（pr_3 纳入条件与 pr_9 体检共用）
+MORPH_PRIMARY_VOTE_MIN = 0.5    # 整图主标签逐柱投票重排：第二标签逐柱计数 ≥ 该比例×纳入柱数且多于主标签时互换主次
+# ---- v8.5.1 底边亚像素仲裁 + 顶部弱证据回退 + 横幅简化 ----
+ENABLE_BOTTOM_SUBPIX_RECONCILE = True   # 末端仲裁开关：整数 y_bottom 与强亚像素底边证据不一致时协调
+BOTTOM_SUBPIX_TOL_PX = 3.0              # 亚像素底与整数底差超过该值(px)才介入
+BOTTOM_SUBPIX_MIN_GAIN_STRENGTH = 1.2   # 延展方向要求的目标行梯度强度下限
+TOP_WEAK_ABS_GATE = 8.0                 # 顶部 DP 中位强度低于该值视为弱证据（正常柱 20+）
+TOP_KEEP_SEED_ENABLED = True            # 顶部弱证据时不外扩，new_top 回退二值种子
+BANNER_MAX_ANOMALY_ITEMS = 2            # 结果图横幅最多显示的异常形貌计数条目（非 Normal）
 ENABLE_LER_OUTLIER_FLAG = True  # 柱数≥10 时对 LER 显著离群柱加"粗糙度离群"旗标
-# v7.1.0：周期起伏（wave_amplitude_nm / wave_period_nm）与"驻波"分类已移除，
-# 标注关键词只剩六类几何形貌。
+# 周期起伏（wave_amplitude_nm / wave_period_nm）与"驻波"分类已移除（该量由侧壁
+# 频谱拟合得到，受单包络形貌与噪声影响大，不作为形貌判据），标注关键词只剩六类几何形貌。
 # 六类几何形貌 + LER/LWR 粗糙度即全部输出指标。
 PROFILE_CLASSES = [
     ("normal", "Normal"), ("top_rounding", "Top-rounding"), ("t_top", "T-top"),
@@ -210,6 +233,34 @@ GT_KEYWORDS = [
     ("top_rounding", "top_rounding"),
     ("toprounding", "top_rounding"),
 ]
+
+
+# ---------------------------------------------------------------------
+# 识别缓存版本指纹（v8.5.2 起单一来源，pr_8/pr_9 共用）
+# ---------------------------------------------------------------------
+# key 集合 = 全部 ENABLE_* 开关 + 影响识别结果的参数并集。
+# 此前 pr_8/pr_9 各自维护 key 列表且已漂移，导致两套缓存失效不同步
+# （audit 缓存读到旧开关组合的 subpix=None 过期结果），故统一到本函数。
+_CACHE_TAG_KEYS = (
+    "REFINE_RADIUS_PX", "PROFILE_FIT_RADIUS_PX", "PROFILE_FIT_MIN_CONTRAST",
+    "PROFILE_FIT_MAX_RESID", "PROFILE_FIT_STRENGTH_SCALE", "SUBPIX_MAX_SHIFT_PX",
+    "HEAD_TRIM_SCAN_ROWS", "TOP_EXTEND_GAIN_GATE", "FOOT_DROP_GRAY_GATE",
+    "GRADIENT_FOOT_CLIP_MAX", "BOTTOM_SUBPIX_TOL_PX",
+    "BOTTOM_SUBPIX_MIN_GAIN_STRENGTH", "TOP_WEAK_ABS_GATE",
+    "BOTTOM_PULL_WEAK", "TOP_RESCUE_PULL", "TOP_RESCUE_GATE",
+    "MIN_COLUMN_HEIGHT", "MIN_AVG_WIDTH", "MIN_ASPECT_RATIO", "MAX_TRACE_GAP",
+)
+
+
+def recognition_cache_tag():
+    """识别缓存版本指纹（8 位十六进制）：APP_VERSION + 全部识别开关与参数。"""
+    import hashlib
+
+    keys = tuple(sorted(k for k in dir(sys.modules[__name__]) if k.startswith("ENABLE_")))
+    keys += _CACHE_TAG_KEYS
+    payload = APP_VERSION + "|" + "|".join(
+        f"{k}={getattr(sys.modules[__name__], k, None)}" for k in keys)
+    return hashlib.md5(payload.encode("utf-8")).hexdigest()[:8]
 
 
 def param_overrides(**overrides):
@@ -276,7 +327,7 @@ MORPHOLOGY_DEFINITION = """每根柱以中段中心为 x=0，顶部为 y=0；按
 样本过少（<5）、分布恒定或众数峰不突出时回退中位数；全图众数 CD 由纳入柱行宽合并计算。
 六类形貌量值以该柱众数 CD 为水平基准线（不再拟合柱身参考线），偏差先取 Q90 再与 0 取大：
 T-top：顶部 z≤18% 的 W−CD众数 正偏差 Q90。
-Top-rounding（v6.6）：主量为"顶部圆角亏缺深度"——顶部 z≤20% 相对锥度线的亏缺 Q90 的一半
+Top-rounding：主量为"顶部圆角亏缺深度"——顶部 z≤20% 相对锥度线的亏缺 Q90 的一半
 （单侧壁收缩的 nm 数）。旧口径"等效圆角半径 sqrt(A/(2(1−π/4)))"由截面积开方换算，会把
 2nm 的顶部亏缺放大到 5nm 量级，与"顶部实际圆掉多少"不符，且量级远大于其余五类的宽度偏差；
 现改为深度口径，与 t_top/footing 等五类同量级可比，等效半径仍以 top_rounding_r_nm 辅助导出。
@@ -285,20 +336,23 @@ Top-rounding 先扣除中段线性锥度（侧壁斜率）再取深度：纯梯�
 deficit_max/2 封顶——真圆角亏缺深度恰为 2r 不受影响，自然圆帽（平台+线性展宽）的
 斜坡亏缺不再虚增半径；无法拟合（中段行不足或斜率非物理）时退回未扣锥度值。
 中间粗/细：中段 35~65% 的 W−CD众数 正/负偏差 Q90；另取"中段宽 vs 底部宽"的对比
-（v7.5.0：人工判断中间细看柱身比柱脚细，锥形柱 A4CD536 中段 8.72 vs 底部 10.46；
+（人工判断中间细看柱身比柱脚细，锥形柱 A4CD536 中段 8.72 vs 底部 10.46；
 只以众数 CD 为基准时该信号仅 0.1nm 级会漏报。中间细 = max(两项)，中间粗不变）。
 Footing：底部 z≥82% 的 W−CD众数 正偏差 Q90；Undercut：底部 z≥82% 的 CD众数−W 正偏差 Q90。
 互斥分类（每柱单标签）：六量值取最大者，≥ 形状阈值归该类；全部低于阈值则为 Normal。
 分类是主导形貌（同区间互斥只报最大者），所有量值仍全量导出。
-形状阈值 = max(1nm, 4×σ_noise)。
+形状阈值 = max(1nm, min(MORPH_NOISE_K×σ_noise, 6nm))（v8.5.2 起 K=6.0，L1 扫描+LOOCV 定档）。
 Top-rounding 额外采用单独门槛 max(形状阈值, 30%×众数 CD)：正常圆顶工艺柱的圆化随 CD
 等比缩放（实测深度 0.05~0.24×CD），圆顶是正常柱形而非缺陷，故用更高的 CD 比例门槛。
-footing 门槛 = max(形状阈值, 12%×众数 CD)：真实 footing 实测 0.26~0.29×CD，柱底渐变
-吸附约 0.12×CD，该门槛滤除吸附假阳性。
-中间细/粗门槛 = max(1nm, 12%×众数 CD)（v7.5.0）：其中"中段 vs 底部"是结构性信号，
+footing 门槛 = max(形状阈值, 10%×众数 CD)：真实 footing 实测 0.26~0.29×CD，柱底渐变
+吸附约 0.10~0.12×CD，该门槛滤除吸附假阳性（v8.5.2 由 L2 扫描+LOOCV 定档 0.10）。
+中间细/粗门槛 = max(1nm, 10%×众数 CD)：其中"中段 vs 底部"是结构性信号，
 不随行噪声缩放，σ 自适应项会把小柱图的真实中间细卡掉（A4CD536 1.73 vs σ 项 2.14）。
-v6.5 整图多标签+星级：整图（平均轮廓）分类在互斥主标签之外，另取超阈值的量值第二大者作
+（v8.5.2 起与 footing 同用 10% 比例，原 12% 同步下调保持两类同级。）
+整图多标签+星级：整图（平均轮廓）分类在互斥主标签之外，另取超阈值的量值第二大者作
 第二标签（最多同时两个 profile，如 Footing+中间细）；0 个超阈值 → Normal。
+整图主标签经逐柱投票重排（v8.5.2）：第二标签的逐柱计数 ≥ 50%×纳入柱数且多于主标签
+计数时两者互换主次（量值物理同源的 Footing/中间细以逐柱多数派定主）；平手保持量值序。
 星级只评主标签量值：≥3×生效阈值 ★★★、≥2× ★★、≥1× ★；生效阈值 = max(形状阈值, 10%×众数 CD)。
 横幅显示"Profile: 标签+标签 ★★ · 各类柱计数"，JSON classification 增加 labels/labels_cn/rating
 字段，profile_classes.csv 与 sample_index.csv 相应增加 labels/rating 列。逐柱仍为互斥单标签。
@@ -306,11 +360,11 @@ v6.5 整图多标签+星级：整图（平均轮廓）分类在互斥主标签�
 柱间差异与低频形貌不进入该估计；无纳入柱时阈值取下限。
 LER：中间 15~85% 侧壁 x(y) 去线性趋势后的 3σ，左右分别计算；LWR 对同一高度段的 R(y)-L(y) 去线性趋势后计算 3σ。
 粗糙度主比较取逐柱原始采样测量值的均值，另存平均坐标轮廓的粗糙度，避免平均时互相抵消。
-v7.1.0 起不再计算周期起伏（幅值/周期）与驻波分类：该量由侧壁频谱拟合得到，受单包络
+不再计算周期起伏（幅值/周期）与驻波分类：该量由侧壁频谱拟合得到，受单包络
 形貌与噪声影响大，不作为形貌判据；粗糙度只保留 LER/LWR 3σ。
 形貌出现数量以量值≥形状阈值计数（JSON 字段沿用 above_1nm 旧名），仅作统一统计阈值；所有原始数值（含 0）均导出。
 检测触及图像/ROI 边界的残柱仍显示逐柱值和截断提示，但不参与平均形貌 baseline；无完整柱时禁止比较。
-识别层（v8.0.0）：主体带选择加入"横向亮带惩罚"——亮段横跨 ≥50% 行宽的行（电极条、
+识别层：主体带选择加入"横向亮带惩罚"——亮段横跨 ≥50% 行宽的行（电极条、
 信息条、连片亮层）活动度按占比线性压低（最低 0.25），防止主段被亮带抢占；
 粘连宽柱暗缝拆分触发条件 1.5×中位宽，找不到可靠暗缝不拆（单柱不误拆）。
 比例尺来自用户输入，跨图比较可分别设置 nm/px；滤波、像素尺寸和测量长度会影响粗糙度，结果未作噪声去偏。
@@ -334,22 +388,6 @@ STAT_ROWS = [
     ("ler_left",      "左缘粗糙度 LER 3σ (nm)"),
     ("ler_right",     "右缘粗糙度 LER 3σ (nm)"),
 ]
-
-
-# =====================================================================
-# GUI 可见参数
-# =====================================================================
-
-# 可见参数保留宽度先验；其余由图像证据自动确定。
-PARAM_DESC = {}
-MAIN_PARAMS = [
-    ("AUTO_CD_ESTIMATE_PX", "Line CD (px，0=自动)", "float", 0, 100000, 1),
-    ("AUTO_CD_TOLERANCE_PX", "允许误差 ±(px)", "float", 1, 10000, 1),
-]
-PARAM_DESC.update({
-    "AUTO_CD_ESTIMATE_PX": "完整柱 Line CD 的大致边界距离（px）。填 0 时由候选柱的中位宽自动估计。",
-    "AUTO_CD_TOLERANCE_PX": "用户先验的半宽范围。输出会同时列出 ±1 倍用户范围与 ±2 倍候选保护范围；边缘残柱/软候选还会自动放宽。",
-})
 
 
 # =====================================================================
@@ -407,7 +445,7 @@ def save_image_scale(image_path, scale):
 # =====================================================================
 
 FORMULA_HELP = """## 1  符号、范围与单位
-本文描述 v8.0.0 实际实现。几何分区为程序定义的工程指标，各项可以同时出现。
+本文描述 v8.1.0 实际实现。几何分区为程序定义的工程指标，各项可以同时出现。
 灰度、binary、坐标三个量分开使用；尺寸来自坐标，不直接由灰度值换算。
 
 第 i 行轮廓为 (y_i, L_i, R_i)，i=0…N−1；y 从顶部向底部增加，L/R 为左右 x 坐标（px）。
@@ -442,7 +480,7 @@ H̄=Σ_j H_j/M，Ȳ_k=z_kH̄，CD̄_k=R̄_k−L̄_k。
 左右坐标离散 σ_Lk=sqrt(Σ_j(L_jk−L̄_k)²/M)，右侧同理。单样本图的阴影是柱间±1σ，
 不是测量误差或置信区间。只有一根柱时该离散为0。
 
-纳入条件：未被图像/ROI截断，且 edge_support≥0.6。
+纳入条件：未被图像/ROI截断，且 edge_support≥EDGE_SUPPORT_GATE（当前 0.6）。
 edge_support=(左 valid=1 数+右 valid=1 数)/(2×轮廓行数)。
 侧边≥10%轮廓行贴框，或最终顶行/底行到达图像边缘，判为截断。
 保留列表中的截断柱/弱证据柱仍有逐柱结果及原因，但不进入 Baseline 平均。
@@ -478,7 +516,7 @@ LER_L=3σ(e_L)，LER_R=3σ(e_R)，LER=(LER_L+LER_R)/2；任一侧缺失时平均
 LWR=3σ(e_W)。左右边缘的相关性会影响 LWR，它不等于两侧LER之和。
 软件没有噪声去偏，滤波和测量长度也影响数值。
 
-（v7.1.0 起已删除周期起伏/驻波：不再做侧壁频谱拟合，无幅值与周期输出。）
+（周期起伏/驻波已删除：不再做侧壁频谱拟合，无幅值与周期输出。）
 单边幅值 A_L/R=sqrt(u²+v²)，报告 A=(A_L+A_R)/2，周期 T=1/f_k*（nm）。
 幅值是正弦单边振幅，不是峰峰值；频率受当前采样长度的 FFT 分辨率限制。
 
@@ -778,12 +816,15 @@ Line CD 与统计 CD 均按左右边界距离输出。
 """
 
 
-ABOUT_HELP = """PR profile analyzer v8.0.0
+ABOUT_HELP = """PR profile analyzer v8.5.1
 原作者：E924744 Kang An
 
 binary 粗轮廓 + 有符号 Scharr + 动态规划 + 亚像素定位。
 支持整图和 ROI、亮/暗柱模式、逐行/逐列灰度曲线、直线量测实时剖面、独立比例尺
 及 Baseline 对比。粘连宽柱按纵向暗缝拆分，碎片柱合并，柱底共识延伸。
+v8.5.0：sigmoid 剖面拟合第三边缘路径、亚像素双轨测量、整图多标签+星级分类。
+v8.5.1：底边亚像素末端仲裁（整数底尊重强亚像素证据）、顶部弱梯度证据回退
+二值种子（防外扩）、结果图横幅只显示最多两个异常形貌与星级。
 过程图含最终选中候选、识别点坐标、证据标记与全部灰度曲线。
 采用可解释的传统视觉算法，无需模型下载。自动明暗不等于语义识别。
 算法、指标公式和输出说明见本程序帮助菜单。
